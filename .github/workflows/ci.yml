@@ -25,5 +25,43 @@ jobs:
       - name: Privacy and secret scan
         run: python -X utf8 tools/check_privacy.py
 
-      - name: Run unit tests
-        run: python -X utf8 -m unittest discover -s tests -v
+      - name: Run main unit tests
+        run: python -W error::ResourceWarning -X utf8 -m unittest discover -s tests -v
+
+      - name: Run Linux Gadget tests
+        run: python -X utf8 -m unittest discover -s clients/linux-gadget -v
+
+      - name: Run XiaoAI bridge and HA discovery tests
+        run: python -X utf8 -m unittest discover -s bridges/xiaoai -v
+
+      - name: Run Chinese routing benchmark
+        run: python -X utf8 tools/eval_benchmark.py
+
+  android-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Build Android debug APK and run JVM unit tests
+        working-directory: clients/android-gadget
+        run: gradle testDebugUnitTest testReleaseUnitTest assembleDebug
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homevoice-android-gadget-debug
+          path: clients/android-gadget/build/outputs/apk/debug/*.apk
+          retention-days: 14

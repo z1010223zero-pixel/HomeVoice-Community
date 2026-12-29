@@ -17,6 +17,7 @@ from .brains.registry import create_brain, list_supported_brains
 from .env_loader import load_dotenv_file
 from .executors import DeviceExecutor, HomeAssistantExecutor, MockHomeExecutor
 from .gadget_hub import GadgetHub
+from .gadget_hub.open_xiaoai_adapter import handle_open_xiaoai_connection
 from .gadget_hub.ws_transport import WebSocketConnection, WebSocketProtocolError, compute_accept_key, parse_upgrade_headers
 from .gadget_hub.xiaozhi_adapter import handle_xiaozhi_connection
 from .jarvis import JarvisOrchestrator, TurnConflictError
@@ -331,6 +332,32 @@ def create_server(
                 hub.handle_connection(ws_conn)
                 self.close_connection = True
                 return
+            if parsed.path == "/v1/open-xiaoai/ws":
+                if not self._authorized():
+                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
+                try:
+                    sec_key = parse_upgrade_headers(self.headers)
+                except WebSocketProtocolError as exc:
+                    _send_json(self, 400, {"ok": False, "error": str(exc)})
+                    return
+                accept_key = compute_accept_key(sec_key)
+                self.protocol_version = "HTTP/1.1"
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept_key)
+                self.end_headers()
+                self.wfile.flush()
+                ws_conn = WebSocketConnection(
+                    self.connection,
+                    rfile=self.rfile,
+                    require_masked=True,
+                    mask_outgoing=False,
+                )
+                handle_open_xiaoai_connection(hub, ws_conn, self.headers)
+                self.close_connection = True
+                return
             if parsed.path == "/v1/xiaozhi/ws":
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
@@ -395,10 +422,10 @@ def create_server(
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             is_device_route = parsed.path.startswith("/v1/devices/") and (
-                parsed.path.endswith("/push") or parsed.path.endswith("/dnd")
+                parsed.path.endswith("/push") or parsed.path.endswith("/dnd") or parsed.path.endswith("/tool")
             )
             if (
-                parsed.path in ("/v1/chat", "/v1/chat/completions", "/v1/action")
+                parsed.path in ("/v1/chat", "/v1/chat/completions", "/v1/action", "/v1/push")
                 or parsed.path.startswith("/v1/confirm/")
                 or is_device_route
             ):
@@ -409,6 +436,11 @@ def create_server(
                 body = _read_json(self)
             except (ValueError, UnicodeDecodeError) as exc:
                 _send_json(self, 400, {"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/v1/push":
+                res = hub.push_routed(body)
+                _send_json(self, int(res.get("status", 200)), res)
                 return
 
             if is_device_route:
@@ -427,6 +459,20 @@ def create_server(
                         _send_json(self, 400, {"ok": False, "error": "invalid_device_id"})
                         return
                     res = hub.set_dnd(device_id, body.get("dnd_active"))
+                    _send_json(self, int(res.get("status", 200)), res)
+                    return
+                if rest.endswith("/tool"):
+                    device_id = unquote(rest[: -len("/tool")])
+                    if not device_id or "/" in device_id:
+                        _send_json(self, 400, {"ok": False, "error": "invalid_device_id"})
+                        return
+                    res = hub.invoke_device_tool(
+                        device_id,
+                        tool=body.get("tool"),
+                        params=body.get("params"),
+                        timeout_s=body.get("timeout_s", 5.0),
+                        actor=str(body.get("actor", "api")),
+                    )
                     _send_json(self, int(res.get("status", 200)), res)
                     return
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import time
 from typing import Any, Mapping
 
 from ..security import Tier
@@ -83,7 +84,8 @@ def handle_xiaozhi_connection(
             fw_version=str(hello_raw.get("version", "xiaozhi-ws")),
         )
         gadget = ConnectedGadget(hello=hello, conn=conn, active_session_id=session_id)
-        hub.promote_pre_hello_to_device(conn, gadget, prev_timeout)
+        if not hub.promote_pre_hello_to_device(conn, gadget, prev_timeout):
+            return
 
         conn.send_text(
             json.dumps({
@@ -113,6 +115,7 @@ def handle_xiaozhi_connection(
                 break
             opcode, payload = frame
             if opcode == OPCODE_BINARY:
+                gadget.last_active_at = time.monotonic()
                 gadget.uplink_audio_frames += 1
                 gadget.uplink_audio_bytes += len(payload)
                 if hub.audio_handler is not None:
@@ -133,6 +136,7 @@ def handle_xiaozhi_connection(
 
             mtype = msg.get("type")
             if mtype == "listen":
+                gadget.last_active_at = time.monotonic()
                 state = str(msg.get("state", ""))
                 if msg.get("session_id"):
                     gadget.active_session_id = str(msg["session_id"])
@@ -141,6 +145,7 @@ def handle_xiaozhi_connection(
                 continue
 
             if mtype == "abort":
+                gadget.last_active_at = time.monotonic()
                 gadget.barge_in_count += 1
                 conn.send_text(
                     json.dumps({
@@ -159,7 +164,7 @@ def handle_xiaozhi_connection(
                     continue
                 from ..mcp_bridge import handle_rpc_message
 
-                rpc_resp = handle_rpc_message(rpc_req, hub.orchestrator)
+                rpc_resp = handle_rpc_message(rpc_req, hub.orchestrator, actor=f"xiaozhi:{device_id}")
                 if rpc_resp is not None:
                     conn.send_text(
                         json.dumps({"type": "mcp", "session_id": gadget.active_session_id, "payload": rpc_resp}, ensure_ascii=False)
