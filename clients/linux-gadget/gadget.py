@@ -1,0 +1,211 @@
+"""Run the offline protocol probe or a Linux ALSA reference terminal."""
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+from urllib.parse import urlsplit
+
+from protocol import Gadget, encode, hello, pcm
+
+
+def report(g):
+    print("SIMULATED queue timings (not hardware SLOs)")
+    for name, goal in (("wake", 400), ("first", 1500), ("stop", 300)):
+        print(f"{name}={g.metrics[name]} ms target<={goal} ms")
+    print("UNMEASURED dispatch<=500ms false_wakes<=1/day accuracy>=95% duplicates=0 negative_writes=0")
+
+
+async def mock(ws):
+    g = Gadget()
+    await ws.send(hello("probe", "demo"))
+    g.receive(await ws.recv())
+    await ws.send(g.wake())
+    for n in range(3):
+        await ws.send(pcm(1, bytes((n + 1, 0)) * 320))
+    g.started["first"] = g.clock()
+    g.receive(await ws.recv())
+    g.receive(await ws.recv())
+    if g.state != "speaking" or not g.queue:
+        raise ValueError("no playback")
+    g.mark("first")
+    await ws.send(g.interrupt())
+    if g.receive(await ws.recv()) != "tts_stop" or g.queue:
+        raise ValueError("playback not flushed")
+    if g.receive(await ws.recv()) != "silent" or not g.card:
+        raise ValueError("DND or push failure")
+    report(g)
+
+
+async def peer(ws):
+    if json.loads(await ws.recv())["type"] != "hello":
+        raise ValueError("hello required")
+    await ws.send(encode("welcome", accepted_codec="pcm_s16le", dnd_active=True))
+    wake = json.loads(await ws.recv())
+    ids = {key: wake[key] for key in ("session_id", "turn_id")}
+    for _ in range(3):
+        frame = await ws.recv()
+        if len(frame) != 641 or frame[0] != 1:
+            raise ValueError("uplink")
+    await ws.send(encode("avatar_state", state="speaking", **ids))
+    await ws.send(pcm(2, frame[1:]))
+    if json.loads(await ws.recv())["type"] != "barge_in":
+        raise ValueError("expected interrupt")
+    await ws.send(encode("tts_stop", **ids))
+    await ws.send(encode("proactive_push", push_id="sample", priority="low",
+                         respect_dnd=True, card=dict(kind="info", card_id="demo", ttl_s=30)))
+
+
+class Wire:
+    def __init__(self):
+        self.frames = asyncio.Queue()
+
+    async def send(self, data):
+        await self.other.frames.put(data)
+
+    async def recv(self):
+        return await self.frames.get()
+
+
+async def loopback():
+    a, b = Wire(), Wire()
+    a.other, b.other = b, a
+    await asyncio.wait_for(asyncio.gather(mock(a), peer(b)), timeout=5)
+
+
+async def heartbeat(ws, g, interval=20):
+    while True:
+        await asyncio.sleep(interval)
+        if not g.ready or g.ping is not None:
+            raise TimeoutError("handshake or pong timeout")
+        g.ping = time.time_ns() // 1000000
+        await ws.send(encode("ping", ts=g.ping))
+
+
+async def session(ws, g, args, commands):
+    g.reset()
+    g.ping = None
+    await ws.send(hello(args.device, args.room))
+    alsa = ["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
+    player = mic = None
+
+    def stop(proc):
+        if proc and proc.returncode is None:
+            proc.kill()
+
+    async def capture():
+        nonlocal mic
+        try:
+            while True:
+                line = (await commands.readline()).decode().strip()
+                if not line:
+                    raise EOFError
+                if line == "wake" and g.ready and mic is None:
+                    mic = await asyncio.create_subprocess_exec("arecord", *alsa,
+                                                              stdout=asyncio.subprocess.PIPE)
+                    await ws.send(g.wake())
+                elif line == "stop" and g.turn:
+                    await ws.send(g.interrupt())
+                elif line == "end":
+                    stop(mic)
+                    mic = None
+                    g.started["first"] = g.clock()
+                elif line.startswith(("approve ", "reject ")):
+                    try:
+                        await ws.send(g.action(line.startswith("approve "), line.split()[1]))
+                    except ValueError:
+                        print("Confirmation unavailable")
+        finally:
+            stop(mic)
+
+    async def uplink():
+        while True:
+            if not mic:
+                await asyncio.sleep(.01)
+                continue
+            source = mic
+            try:
+                data = await source.stdout.readexactly(640)
+            except asyncio.IncompleteReadError:
+                if source is mic:
+                    raise
+                continue
+            if source is mic:
+                await ws.send(pcm(1, data))
+
+    async def playback():
+        nonlocal player
+        while True:
+            if g.queue and not g.muted:
+                if not player:
+                    player = await asyncio.create_subprocess_exec("aplay", *alsa,
+                                                                 stdin=asyncio.subprocess.PIPE)
+                if g.queue and not g.muted:
+                    player.stdin.write(g.queue.popleft())
+                    g.mark("first")
+                    await player.stdin.drain()
+            await asyncio.sleep(.01)
+
+    async def receive():
+        nonlocal player
+        while True:
+            frame = await ws.recv()
+            result = g.receive(frame)
+            if result == "alert":
+                print(repr(json.loads(frame).get("speak_text", "")), flush=True)
+            if result == "pong" and json.loads(frame).get("ts") == g.ping:
+                g.ping = None
+            if result in ("tts_stop", "silent"):
+                stop(player)
+                player = None
+            if result in ("alert", "silent", "ui_card", "avatar_state", "tts_stop", "welcome"):
+                print(g.state, g.metrics, flush=True)
+                if g.card and result in ("alert", "silent", "ui_card"):
+                    print(repr([g.card[0].get(k) for k in ("title", "body")]), flush=True)
+
+    jobs = [asyncio.create_task(task) for task in
+            (heartbeat(ws, g), capture(), uplink(), playback(), receive())]
+    try:
+        await asyncio.gather(*jobs)
+    finally:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        stop(player)
+
+
+async def live(args):
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import WebSocketException
+    token = os.environ.get("GADGET_TOKEN", "")
+    url = urlsplit(args.url)
+    if not token or url.scheme != "wss" or not url.hostname or url.username or url.query:
+        raise SystemExit("Use wss and a separate GADGET_TOKEN")
+    commands = asyncio.StreamReader()
+    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(commands), sys.stdin)
+    g, delay = Gadget(), 1
+    while True:
+        try:
+            async with connect(args.url, additional_headers={"Authorization": "Bearer " + token},
+                               ping_interval=None, max_size=65536) as ws:
+                await session(ws, g, args, commands)
+        except EOFError:
+            return
+        except (WebSocketException, OSError, ValueError, asyncio.IncompleteReadError):
+            if g.ready:
+                delay = 1
+            g.reset()
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser()
+    modes = cli.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--mock-audio", action="store_true")
+    modes.add_argument("--url")
+    cli.add_argument("--device", default="desk")
+    cli.add_argument("--room", default="study")
+    options = cli.parse_args()
+    asyncio.run(loopback() if options.mock_audio else live(options))
