@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import urlparse
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -27,6 +28,11 @@ def _truthy(env: Mapping[str, str], name: str) -> bool:
 
 def _present(env: Mapping[str, str], name: str) -> bool:
     return bool(env.get(name, "").strip())
+
+
+def _valid_http_url(raw: str) -> bool:
+    parsed = urlparse(raw.strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
 def _check(name: str, status: str, detail: str) -> dict[str, str]:
@@ -137,7 +143,12 @@ def run_doctor(
     if not ws_ok and brain not in ("doubao-realtime", "gemini-live"):
         checks.append(_check("optional_websockets", "warn", "not installed (only needed for realtime voice)"))
 
-    has_webhook = _present(env, "HOMEVOICE_ALERT_WEBHOOK_URL")
+    webhook_url = env.get("HOMEVOICE_ALERT_WEBHOOK_URL", "").strip()
+    if webhook_url and not _valid_http_url(webhook_url):
+        checks.append(_check("alert_webhook", "error", "HOMEVOICE_ALERT_WEBHOOK_URL must use http:// or https://"))
+        has_webhook = False
+    else:
+        has_webhook = bool(webhook_url)
     has_telegram = _present(env, "HOMEVOICE_TELEGRAM_BOT_TOKEN") and _present(env, "HOMEVOICE_TELEGRAM_CHAT_ID")
     has_primary_alert = has_webhook or has_telegram
     has_screen_aux = _present(env, "HOMEVOICE_SCREEN_ALERT_DEVICE")

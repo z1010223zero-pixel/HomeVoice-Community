@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,65 @@ class DoctorTests(unittest.TestCase):
             dumped = json.dumps(r_no_alert)
             self.assertNotIn("tok-hidden", dumped)
             self.assertNotIn("api-hidden", dumped)
+
+    def test_malformed_webhook_url_privacy_failure_and_valid_tls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = json.loads(self.cfg.read_text(encoding="utf-8"))
+            raw["policy"]["allow_inline_demo_confirm"] = False
+            strict_cfg = Path(tmp) / "strict.json"
+            strict_cfg.write_text(json.dumps(raw), encoding="utf-8")
+
+            bad_url = "not-a-valid-url-SECRET_URL"
+            r_bad_wh = run_doctor(
+                {
+                    "HOMEVOICE_EXECUTOR": "homeassistant",
+                    "HA_URL": "http://example.invalid:8123",
+                    "HA_TOKEN": "tok-hidden",
+                    "HOMEVOICE_API_TOKEN": "api-hidden",
+                    "HOMEVOICE_ALERT_WEBHOOK_URL": bad_url,
+                },
+                strict_cfg,
+            )
+            self.assertFalse(r_bad_wh["ok"])
+            checks = self._by_name(r_bad_wh)
+            self.assertEqual(checks["alert_webhook"]["status"], "error")
+            self.assertEqual(checks["executor"]["status"], "error")
+            self.assertNotIn(bad_url, json.dumps(r_bad_wh))
+
+            r_priv = run_doctor({}, self.cfg, check_privacy_fn=lambda: 1)
+            self.assertFalse(r_priv["ok"])
+            self.assertEqual(self._by_name(r_priv)["privacy"]["status"], "error")
+
+            if shutil.which("openssl"):
+                cert_path = Path(tmp) / "cert.pem"
+                key_path = Path(tmp) / "key.pem"
+                subprocess.run(
+                    [
+                        "openssl",
+                        "req",
+                        "-x509",
+                        "-newkey",
+                        "rsa:2048",
+                        "-nodes",
+                        "-keyout",
+                        str(key_path),
+                        "-out",
+                        str(cert_path),
+                        "-days",
+                        "1",
+                        "-subj",
+                        "/CN=127.0.0.1",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                r_tls_ok = run_doctor(
+                    {"HOMEVOICE_TLS_CERT": str(cert_path), "HOMEVOICE_TLS_KEY": str(key_path)},
+                    self.cfg,
+                )
+                self.assertTrue(r_tls_ok["ok"])
+                self.assertEqual(self._by_name(r_tls_ok)["tls"]["status"], "ok")
 
 
 if __name__ == "__main__":

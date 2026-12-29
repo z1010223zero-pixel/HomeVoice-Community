@@ -350,12 +350,13 @@ class GadgetRealtimeBridge:
                 else:
                     # A live different gadget currently owns this device_id; refuse eviction.
                     return None
+            normalized_sid = gadget.active_session_id.strip() if isinstance(gadget.active_session_id, str) else ""
             session = _BridgeSession(
                 gadget=gadget,
                 queue=asyncio.Queue(maxsize=self._max_queue_frames),
                 barge_in_event=asyncio.Event(),
                 pending_uplink=deque(maxlen=self._max_queue_frames),
-                upstream_session_id=gadget.active_session_id or None,
+                upstream_session_id=normalized_sid or None,
             )
             self._sessions[device_id] = session
 
@@ -636,8 +637,12 @@ class GadgetRealtimeBridge:
             "tool_runner": _tool_runner,
         }
         if self._accepts_session_ids:
-            sid = session.upstream_session_id or gadget.active_session_id or f"gs-{secrets.token_hex(6)}"
-            session.upstream_session_id = sid
+            with self._lock:
+                raw_sid = session.upstream_session_id or (
+                    gadget.active_session_id.strip() if isinstance(gadget.active_session_id, str) else ""
+                )
+                sid = raw_sid or f"gs-{secrets.token_hex(6)}"
+                session.upstream_session_id = sid
             kwargs["session_id"] = sid
             kwargs["connect_id"] = f"gc-{secrets.token_hex(6)}"
         if self._connector is not None:

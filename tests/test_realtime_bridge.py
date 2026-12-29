@@ -695,9 +695,9 @@ class RealtimeBridgeTests(unittest.TestCase):
             ws.send_text(json.dumps(_android_hello("shut-1")))
             ws.recv_frame()
             # Push 5 frames into max_queue_frames=2 bridge; assert oldest dropped and newest retained.
-            # Test directly with pending_uplink semantics while loop is paused on a thread event.
+            # Test directly with pending_uplink semantics while loop is deterministically paused on paused_evt.
             g_unit = ConnectedGadget(hello=_DummyGadget(device_id="q-unit").hello, conn=_DummyConn(closed=False))
-            bridge._active_gadget_check = None
+            paused_evt = threading.Event()
             unit_gate = threading.Event()
             unit_started = threading.Event()
             unit_audio: list[bytes] = []
@@ -722,8 +722,8 @@ class RealtimeBridgeTests(unittest.TestCase):
             try:
                 loop = unit_bridge._ensure_loop()
                 assert loop is not None
-                loop.call_soon_threadsafe(lambda: (unit_started.is_set(), unit_gate.wait(timeout=1.0)))
-                time.sleep(0.05)
+                loop.call_soon_threadsafe(lambda: (paused_evt.set(), unit_gate.wait(timeout=1.0)))
+                self.assertTrue(paused_evt.wait(timeout=2.0))
                 for i in range(5):
                     unit_bridge.on_audio(g_unit, bytes([i]) * 640)
                 unit_gate.set()
@@ -737,6 +737,7 @@ class RealtimeBridgeTests(unittest.TestCase):
             ws.send_binary(encode_audio_frame(AUDIO_PREFIX_UPLINK, b"\x02" * 640))
             self.assertTrue(started_evt.wait(timeout=2.0))
             self.assertTrue(got_audio_evt.wait(timeout=2.0))
+            self.assertEqual(audio_seen, [b"\x01" * 640, b"\x02" * 640])
 
             # Device telemetry accepts battery_present=false without battery_pct/temp_c.
             ws.send_text(json.dumps({"v": 1, "type": "device_telemetry", "battery_present": False, "charging": True}))
@@ -768,8 +769,13 @@ class RealtimeBridgeTests(unittest.TestCase):
         )
         session_ids_seen: list[str] = []
         second_started = threading.Event()
+        first_cancelled = threading.Event()
+        ws_counter = {"n": 0}
 
         class TrackingWS:
+            def __init__(self, idx: int):
+                self.idx = idx
+
             async def send(self, data: bytes) -> None:
                 decoded = decode_realtime_frame(data)
                 if decoded["event_id"] == EVENT_START_SESSION:
@@ -778,12 +784,23 @@ class RealtimeBridgeTests(unittest.TestCase):
                         second_started.set()
 
             async def recv(self) -> bytes | None:
-                await asyncio.sleep(30)
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    if self.idx == 1:
+                        first_cancelled.set()
+                    raise
                 return None
 
         @asynccontextmanager
         async def fake_connector(_url, _headers):
-            yield TrackingWS()
+            ws_counter["n"] += 1
+            idx = ws_counter["n"]
+            try:
+                yield TrackingWS(idx)
+            finally:
+                if idx == 1:
+                    first_cancelled.set()
 
         bridge = GadgetRealtimeBridge(orchestrator, connector=fake_connector)
         hub = GadgetHub(orchestrator, realtime_bridge=bridge)
@@ -806,6 +823,7 @@ class RealtimeBridgeTests(unittest.TestCase):
 
                 ws.send_text(json.dumps({"v": 1, "type": "wake_detected", "session_id": "sid-2", "turn_id": "t2"}))
                 ws.recv_frame()  # listening
+                self.assertTrue(first_cancelled.wait(timeout=2.0))
                 self.assertTrue(second_started.wait(timeout=2.0))
                 self.assertEqual(session_ids_seen, ["sid-1", "sid-2"])
             finally:
@@ -814,6 +832,47 @@ class RealtimeBridgeTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+    def test_stereo_pcm_skips_mono_resampling(self):
+        config = load_jarvis_config(Path("examples/jarvis.example.json"))
+        orchestrator = JarvisOrchestrator(
+            config,
+            MockHomeExecutor(config.devices),
+            DoubaoRealtimeBrain(DoubaoRealtimeConfig(app_id="demo", access_token="demo")),
+        )
+        bridge = GadgetRealtimeBridge(orchestrator)
+        g_stereo = ConnectedGadget(
+            hello=_DummyGadget(codec="pcm_s16le", sample_rate=16000, channels=2, frame_ms=20).hello,
+            conn=_DummyConn(closed=False),
+        )
+        from homevoice.gadget_hub.realtime_bridge import _BridgeSession
+        from collections import deque
+
+        raw_audio = b"\x01\x02" * 640
+        with patch("homevoice.gadget_hub.realtime_bridge.resample_pcm16_mono") as mock_resample:
+            loop = asyncio.new_event_loop()
+            try:
+                sess = _BridgeSession(
+                    gadget=g_stereo,
+                    queue=asyncio.Queue(),
+                    barge_in_event=asyncio.Event(),
+                    pending_uplink=deque(),
+                )
+                norm = {
+                    "audio": raw_audio,
+                    "audio_rate": 24000,
+                    "next_state": None,
+                    "flush_tail": False,
+                    "interrupted": False,
+                    "error": None,
+                    "tool_blocked": None,
+                }
+                bridge._handle_normalized_event(sess, norm, pcm_frame_bytes(g_stereo))
+            finally:
+                loop.close()
+            mock_resample.assert_not_called()
+        self.assertEqual(len(g_stereo.conn.sent_audio), 1)
+        self.assertEqual(g_stereo.conn.sent_audio[0][1:], raw_audio)
 
 
 if __name__ == "__main__":
