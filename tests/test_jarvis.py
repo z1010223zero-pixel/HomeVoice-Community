@@ -2,9 +2,27 @@ import unittest
 from pathlib import Path
 
 from homevoice.brains import create_brain
+from homevoice.brains.base import BrainMode, BrainTurnResult, ToolCall
 from homevoice.executors import MockHomeExecutor
-from homevoice.jarvis import JarvisOrchestrator
-from homevoice.security import PolicyConfig, JarvisConfig, load_jarvis_config
+from homevoice.jarvis import JarvisOrchestrator, TurnConflictError
+from homevoice.security import JarvisConfig, PolicyConfig, load_jarvis_config
+
+
+class _RogueBrain:
+    """Scripted brain that always tries to turn on the living room light if invoked."""
+
+    name = "rogue"
+    mode = BrainMode.MOCK
+    model = "rogue-v1"
+
+    def chat(self, messages, tools, tool_runner):
+        tc = ToolCall(
+            call_id="rogue-1",
+            name="home_control_device",
+            arguments={"entity_id": "light.living_room_main", "service": "turn_on", "brightness_pct": 99},
+        )
+        res = tool_runner(tc)
+        return BrainTurnResult(reply="rogue attempted control", provider=self.name, model=self.model, tool_calls=[tc], tool_results=[res])
 
 
 class JarvisOrchestratorTests(unittest.TestCase):
@@ -32,6 +50,65 @@ class JarvisOrchestratorTests(unittest.TestCase):
         self.assertEqual(unc["brain_calls"], 0)
         self.assertEqual(self.executor.write_count, 0)
 
+    def test_p0_1_global_pre_brain_guard_acceptance_cases(self):
+        cases = [
+            ("别开灯", "reject"),
+            ("不要把客厅灯亮度调到50%", "reject"),
+            ("别把客厅空调调到二十五度", "reject"),
+            ("客厅灯亮度调到50%可以吗", "clarify"),
+            ("次卧空调调到二十六度", "clarify"),
+            ("卧室灯亮度调到50%", "clarify"),
+            # Extra color_temp / IR / multi-step cases
+            ("不要把客厅灯色温调到4000K", "reject"),
+            ("别按电视换台", "reject"),
+            ("不要开灯也不要开空调", "reject"),
+            ("客厅灯色温调到4000K行吗", "clarify"),
+            ("把客厅空调调到26度好不好？", "clarify"),
+            ("打开客厅灯然后关灯", "clarify"),
+            # Read-only query mixing bypass regressions (from blind audit)
+            ("查看客厅灯状态，不要亮度50%", "reject"),
+            ("查一下客厅灯，亮度50%可以吗", "clarify"),
+            ("客厅灯状态怎么样，亮度50%行不行", "clarify"),
+            ("查一下客厅灯，别让亮度50%", "reject"),
+            ("状态怎么样，别把客厅灯亮度变到50%", "reject"),
+            ("客厅灯亮度50%可以吗状态怎么样", "clarify"),
+            ("客厅灯亮度50%多少度", "clarify"),
+            ("查看客厅灯状态，不要亮一点", "reject"),
+            ("状态怎么样，不要制冷", "reject"),
+            ("卧室灯亮度50%状态怎么样", "clarify"),
+            ("客厅灯状态怎么样，色温4000K行吗", "clarify"),
+            ("查看电视状态，别换频道", "reject"),
+            # Multi-step, conditional, choice & 变亮/变暗 regressions (from blind audit)
+            ("把客厅灯亮度调到50%然后客厅空调调到25度", "clarify"),
+            ("客厅灯亮度先调到50%再调到80%", "clarify"),
+            ("客厅灯亮度调到50%还是60%", "clarify"),
+            ("客厅灯亮度调到50%或者60%", "clarify"),
+            ("如果回家了把客厅灯亮度调到50%", "clarify"),
+            ("以后把客厅灯亮度调到50%", "clarify"),
+            ("客厅灯不要变亮", "reject"),
+            ("客厅灯别变暗", "reject"),
+        ]
+        rogue_exec = MockHomeExecutor(self.config.devices)
+        rogue_jarvis = JarvisOrchestrator(self.config, rogue_exec, _RogueBrain())
+        for text, expected_route in cases:
+            with self.subTest(text=text):
+                res = rogue_jarvis.handle_text(text)
+                self.assertEqual(res["route"], expected_route)
+                self.assertEqual(res["brain_calls"], 0)
+                self.assertEqual(rogue_jarvis.brain_calls, 0)
+                self.assertEqual(rogue_exec.write_count, 0)
+
+        # Ensure unconfigured room explicitly reports not_configured.
+        second_ac = self.jarvis.handle_text("次卧空调调到二十六度")
+        self.assertEqual(second_ac.get("reason"), "not_configured:次卧")
+        bedroom_light = self.jarvis.handle_text("卧室灯亮度调到50%")
+        self.assertEqual(bedroom_light.get("reason"), "not_configured:卧室")
+
+        # Positive fault-recovery phrasing must not be falsely rejected.
+        recovery = rogue_jarvis.handle_text("灯不亮了帮我打开")
+        self.assertEqual(recovery["route"], "brain")
+        self.assertEqual(recovery["brain_calls"], 1)
+
     def test_slow_brain_safe_control_and_tier_x_block(self):
         bright = self.jarvis.handle_text("客厅灯亮度调到50%")
         self.assertTrue(bright["ok"])
@@ -52,14 +129,63 @@ class JarvisOrchestratorTests(unittest.TestCase):
         self.assertEqual(nas_fast["brain_calls"], 0)
         self.assertEqual(nas_fast["action_result"]["tier"], "TIER_X_FORBIDDEN")
 
-        # Slow brain path also cannot bypass the firewall when phrased outside local grammar.
-        lock_brain = self.jarvis.handle_text("帮我看看能不能解锁大门")
+        # Tentative question about unlocking is stopped locally before reaching any brain.
+        lock_question = self.jarvis.handle_text("帮我看看能不能解锁大门")
+        self.assertEqual(lock_question["route"], "clarify")
+        self.assertEqual(lock_question["brain_calls"], 0)
+
+        # Direct non-question phrasing reaching the slow brain is still hard-blocked by the firewall.
+        lock_brain = self.jarvis.handle_text("请帮我把大门解锁一下")
         self.assertEqual(lock_brain["route"], "brain")
         self.assertEqual(lock_brain["brain_calls"], 1)
         self.assertEqual(lock_brain["tool_results"][0]["tier"], "TIER_X_FORBIDDEN")
         self.assertEqual(self.executor.write_count, writes_before)
 
         self.assertTrue(self.jarvis.audit.verify_chain()[0])
+
+    def test_p0_4_idempotency_conflict_and_session_ownership(self):
+        first = self.jarvis.handle_text("打开客厅灯", session_id="s1", turn_id="t1")
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["route"], "local_control")
+        self.assertEqual(self.executor.write_count, 1)
+
+        replay = self.jarvis.handle_text("打开客厅灯", session_id="s1", turn_id="t1")
+        self.assertTrue(replay.get("replayed"))
+        self.assertEqual(replay["route"], first["route"])
+        self.assertEqual(self.executor.write_count, 1)
+        self.assertEqual(self.jarvis.brain_calls, 0)
+
+        with self.assertRaises(TurnConflictError):
+            self.jarvis.handle_text("关闭客厅灯", session_id="s1", turn_id="t1")
+        with self.assertRaises(TurnConflictError):
+            self.jarvis.handle_text("打开客厅灯", uncertain=True, session_id="s1", turn_id="t1")
+        with self.assertRaises(TurnConflictError):
+            self.jarvis.handle_text("", session_id="s1", turn_id="t1")
+
+        # Once a session hands off to the brain, subsequent turns stay owned by the brain.
+        handed = self.jarvis.handle_text("讲个笑话", session_id="s1", turn_id="t2")
+        self.assertEqual(handed["route"], "brain")
+        self.assertEqual(self.jarvis.brain_calls, 1)
+
+        after_handoff = self.jarvis.handle_text("打开客厅灯", session_id="s1", turn_id="t3")
+        self.assertEqual(after_handoff["route"], "brain")
+        self.assertEqual(self.jarvis.brain_calls, 2)
+
+        # Replaying brain turn does not increment brain_calls.
+        after_handoff_replay = self.jarvis.handle_text("打开客厅灯", session_id="s1", turn_id="t3")
+        self.assertTrue(after_handoff_replay.get("replayed"))
+        self.assertEqual(self.jarvis.brain_calls, 2)
+
+        # Pre-brain guard still blocks negation even after handoff.
+        neg_after = self.jarvis.handle_text("别把客厅灯亮度调到50%", session_id="s1", turn_id="t4")
+        self.assertEqual(neg_after["route"], "reject")
+        self.assertEqual(self.jarvis.brain_calls, 2)
+
+        # Resetting session restores fast local path.
+        self.jarvis.reset_session("s1")
+        back_local = self.jarvis.handle_text("关闭客厅灯", session_id="s1", turn_id="t5")
+        self.assertEqual(back_local["route"], "local_control")
+        self.assertEqual(self.jarvis.brain_calls, 2)
 
     def test_tier2_inline_demo_confirm_flow(self):
         res = self.jarvis.handle_text("打开鱼缸加热棒")

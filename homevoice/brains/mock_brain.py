@@ -5,9 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any, Callable
 
+from ..parser import extract_mentioned_rooms
 from .base import BrainMode, BrainTurnResult, ToolCall
 
 _TEMP_RE = re.compile(r"(主卧|客厅)空调.*?(\d{1,2})\s*度")
+_ANY_TEMP_RE = re.compile(r"(\d{1,2})\s*度")
 _BRIGHT_RE = re.compile(r"亮度.*?(\d{1,3})\s*%?")
 _CHINESE_NUMS = {
     "十六": 16, "十七": 17, "十八": 18, "十九": 19, "二十": 20,
@@ -107,9 +109,17 @@ class MockJarvisBrain:
                 tool_results=results,
             )
 
-        # Brightness control.
+        # Brightness control (never fall back across rooms).
         bright_match = _BRIGHT_RE.search(user_text)
         if bright_match and ("灯" in user_text or "客厅" in user_text):
+            rooms = extract_mentioned_rooms(user_text)
+            if any(room != "客厅" for room in rooms):
+                missing = ", ".join(r for r in rooms if r != "客厅")
+                return BrainTurnResult(
+                    reply=f"未配置「{missing}」的灯光设备，未执行任何操作，也不会跨房间回退到客厅灯。",
+                    provider=self.name,
+                    model=self.model,
+                )
             pct = max(1, min(100, int(bright_match.group(1))))
             res = invoke(
                 "mock-light-1",
@@ -132,11 +142,32 @@ class MockJarvisBrain:
                 tool_results=results,
             )
 
-        # AC temperature control (numeric or Chinese).
+        # AC temperature control (numeric or Chinese; never fall back across rooms).
         temp_match = _TEMP_RE.search(user_text)
-        temp_val = int(temp_match.group(2)) if temp_match else _extract_chinese_temp(user_text)
+        any_temp_match = _ANY_TEMP_RE.search(user_text)
+        temp_val = (
+            int(temp_match.group(2))
+            if temp_match
+            else (int(any_temp_match.group(1)) if any_temp_match else _extract_chinese_temp(user_text))
+        )
         if temp_val is not None and "空调" in user_text:
-            entity = "climate.living_ac" if "客厅" in user_text else "climate.master_ac"
+            rooms = extract_mentioned_rooms(user_text)
+            if rooms == ["客厅"]:
+                entity = "climate.living_ac"
+            elif rooms == ["主卧"]:
+                entity = "climate.master_ac"
+            elif not rooms:
+                return BrainTurnResult(
+                    reply="请明确指定要调节哪个房间的空调（已配置：客厅、主卧），未执行任何操作。",
+                    provider=self.name,
+                    model=self.model,
+                )
+            else:
+                return BrainTurnResult(
+                    reply=f"未配置「{'、'.join(rooms)}」的空调设备，未执行任何操作，也不会跨房间回退。",
+                    provider=self.name,
+                    model=self.model,
+                )
             res = invoke(
                 "mock-ac-1",
                 "home_control_device",

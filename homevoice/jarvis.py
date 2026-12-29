@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import threading
 import time
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
 
 from .brains.base import HOMEVOICE_TOOLS, ToolCall, VoiceBrain
 from .executors import DeviceExecutor
-from .parser import parse as parse_local_command
+from .parser import guard_control_intent, is_fault_symptom_only, parse as parse_local_command
 from .security import AuditLog, ConfirmationStore, JarvisConfig, SecurityPolicy, Tier
 
 AlertSender = Callable[[dict[str, Any]], bool]
+
+
+class TurnConflictError(ValueError):
+    """Raised when a session/turn_id pair is reused with a different request."""
 
 
 class JarvisOrchestrator:
@@ -35,8 +40,19 @@ class JarvisOrchestrator:
         self.audit = AuditLog(audit_path)
         self.alert_sender = alert_sender
         self.alias_map = config.alias_map()
+        self._configured_rooms = frozenset(spec.room for spec in config.devices.values() if spec.room)
         self.brain_calls = 0
         self._lock = threading.Lock()
+        self._turn_cache: dict[tuple[str, str], tuple[tuple[bytes, bool], dict[str, Any]]] = {}
+        self._session_handed_off: set[str] = set()
+
+    def reset_session(self, session_id: str) -> None:
+        """Reset session ownership back to local-fast-capable mode."""
+        sid = session_id.strip()
+        if not sid:
+            return
+        with self._lock:
+            self._session_handed_off.discard(sid)
 
     def execute_action(self, *, actor: str, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = dict(params) if isinstance(params, dict) else {}
@@ -219,12 +235,95 @@ class JarvisOrchestrator:
         )
         return {"ok": False, "status": 403, "tier": Tier.TIER_X_FORBIDDEN.value, "reason": "unknown_tool"}
 
-    def handle_text(self, text: str, *, actor: str = "user", uncertain: bool = False) -> dict[str, Any]:
+    def handle_text(
+        self,
+        text: str,
+        *,
+        actor: str = "user",
+        uncertain: bool = False,
+        session_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> dict[str, Any]:
         started = time.monotonic()
-        if not isinstance(text, str) or not text.strip():
+        cleaned = text.strip() if isinstance(text, str) else ""
+        if not cleaned:
+            if turn_id is not None and isinstance(turn_id, str) and turn_id.strip():
+                sid = (session_id or "default").strip() or "default"
+                tid = turn_id.strip()
+                with self._lock:
+                    if (sid, tid) in self._turn_cache:
+                        raise TurnConflictError("turn_id already used with different request")
             return {"ok": False, "route": "invalid", "reply": "请输入有效的中文指令或问题。", "brain_calls": 0}
-        cleaned = text.strip()
 
+        cache_key: tuple[str, str] | None = None
+        stamp: tuple[bytes, bool] | None = None
+        if turn_id is not None:
+            if not isinstance(turn_id, str) or not turn_id.strip():
+                raise ValueError("turn_id must be a non-empty string")
+            if session_id is not None and not isinstance(session_id, str):
+                raise ValueError("session_id must be a string")
+            sid = (session_id or "default").strip() or "default"
+            tid = turn_id.strip()
+            cache_key = (sid, tid)
+            stamp = (sha256(cleaned.encode("utf-8")).digest(), bool(uncertain))
+            with self._lock:
+                existing = self._turn_cache.get(cache_key)
+                if existing is not None:
+                    old_stamp, cached_result = existing
+                    if old_stamp != stamp:
+                        raise TurnConflictError("turn_id already used with different request")
+                    replayed = dict(cached_result)
+                    replayed["replayed"] = True
+                    return replayed
+                # Reserve before dispatch so concurrent retries never double-execute.
+                self._turn_cache[cache_key] = (
+                    stamp,
+                    {
+                        "ok": False,
+                        "route": "in_progress",
+                        "path": "local",
+                        "reply": "该请求正在处理中，请稍后。",
+                        "brain_calls": 0,
+                    },
+                )
+
+        try:
+            result = self._handle_text_inner(
+                cleaned,
+                started=started,
+                actor=actor,
+                uncertain=uncertain,
+                session_id=session_id.strip() if isinstance(session_id, str) and session_id.strip() else None,
+            )
+        except Exception:
+            if cache_key is not None and stamp is not None:
+                with self._lock:
+                    self._turn_cache[cache_key] = (
+                        stamp,
+                        {
+                            "ok": False,
+                            "route": "error",
+                            "path": "local",
+                            "reply": "处理失败，未自动重试。",
+                            "brain_calls": 0,
+                        },
+                    )
+            raise
+
+        if cache_key is not None and stamp is not None:
+            with self._lock:
+                self._turn_cache[cache_key] = (stamp, dict(result))
+        return result
+
+    def _handle_text_inner(
+        self,
+        cleaned: str,
+        *,
+        started: float,
+        actor: str,
+        uncertain: bool,
+        session_id: str | None,
+    ) -> dict[str, Any]:
         # Guard against missing speech onset (e.g. clipped negation).
         if uncertain:
             self.audit.append(
@@ -244,56 +343,123 @@ class JarvisOrchestrator:
                 "latency_ms": round((time.monotonic() - started) * 1000, 2),
             }
 
-        # Step 1: Fast local exact-match parser (zero LLM cost, sub-millisecond).
-        route, target, action = parse_local_command(cleaned, self.alias_map)
-        if route == "reject":
+        # Step 0: Global pre-brain safety guard (negation, tentative questions, unconfigured rooms).
+        guard_route, guard_reason = guard_control_intent(cleaned, self.alias_map, self._configured_rooms)
+        if guard_route == "reject":
             self.audit.append(
                 actor=actor,
-                action="voice.local",
+                action="voice.guard",
                 tier=Tier.TIER_X_FORBIDDEN,
                 outcome="rejected",
-                reason="negation detected by local parser",
+                reason=guard_reason or "negation_detected",
                 params={},
             )
             return {
                 "ok": True,
                 "route": "reject",
                 "path": "local",
+                "reason": guard_reason,
                 "reply": "检测到否定表达，已安全拦截，不会执行设备操作。",
                 "brain_calls": 0,
                 "latency_ms": round((time.monotonic() - started) * 1000, 2),
             }
-
-        if route == "control" and target is not None and action in ("on", "off"):
-            service = "turn_on" if action == "on" else "turn_off"
-            res = self.execute_action(
-                actor="local-fast",
-                action="ha.control",
-                params={"entity_id": target, "service": service},
+        if guard_route == "clarify":
+            self.audit.append(
+                actor=actor,
+                action="voice.guard",
+                tier=Tier.TIER_0_READ,
+                outcome="clarify",
+                reason=guard_reason or "clarify_required",
+                params={},
             )
-            if res.get("ok"):
-                verb_zh = "打开" if action == "on" else "关闭"
-                reply = f"已在本地快路径{verb_zh} {target}（回读：{res.get('readback')}）。"
-            elif res.get("pending_confirm"):
-                reply = (
-                    f"{target} 属于高风险设备，需要二次确认。"
-                    f"单号 {res.get('confirm_id')}，验证码 {res.get('code', '已发送')}。"
-                )
+            if guard_reason and guard_reason.startswith("not_configured:"):
+                room = guard_reason.split(":", 1)[1]
+                reply = f"未配置「{room}」的设备，已拒绝跨房间猜测，不会执行任何操作。"
             else:
-                reply = f"本地快路径被安全策略拦截（{res.get('tier')}）：{res.get('reason')}。"
+                reply = "检测到疑问或试探表达，为避免误操作，请明确说出指令后再执行。"
             return {
-                "ok": bool(res.get("ok")),
-                "route": "local_control",
+                "ok": True,
+                "route": "clarify",
                 "path": "local",
-                "action_result": res,
+                "reason": guard_reason,
                 "reply": reply,
                 "brain_calls": 0,
                 "latency_ms": round((time.monotonic() - started) * 1000, 2),
             }
 
+        # Step 1: Fast local exact-match parser (skipped once an explicit session hands off to brain).
+        with self._lock:
+            handed_off = session_id is not None and session_id in self._session_handed_off
+
+        if not handed_off:
+            route, target, action = parse_local_command(cleaned, self.alias_map)
+            if route == "reject" and not is_fault_symptom_only(cleaned):
+                self.audit.append(
+                    actor=actor,
+                    action="voice.local",
+                    tier=Tier.TIER_X_FORBIDDEN,
+                    outcome="rejected",
+                    reason="negation detected by local parser",
+                    params={},
+                )
+                return {
+                    "ok": True,
+                    "route": "reject",
+                    "path": "local",
+                    "reply": "检测到否定表达，已安全拦截，不会执行设备操作。",
+                    "brain_calls": 0,
+                    "latency_ms": round((time.monotonic() - started) * 1000, 2),
+                }
+            if route == "clarify":
+                self.audit.append(
+                    actor=actor,
+                    action="voice.local",
+                    tier=Tier.TIER_0_READ,
+                    outcome="clarify",
+                    reason="ambiguous or unsupported local command",
+                    params={},
+                )
+                return {
+                    "ok": True,
+                    "route": "clarify",
+                    "path": "local",
+                    "reply": "指令不明确或包含多个动作，为避免误操作，请一次只说一个明确设备。",
+                    "brain_calls": 0,
+                    "latency_ms": round((time.monotonic() - started) * 1000, 2),
+                }
+
+            if route == "control" and target is not None and action in ("on", "off"):
+                service = "turn_on" if action == "on" else "turn_off"
+                res = self.execute_action(
+                    actor="local-fast",
+                    action="ha.control",
+                    params={"entity_id": target, "service": service},
+                )
+                if res.get("ok"):
+                    verb_zh = "打开" if action == "on" else "关闭"
+                    reply = f"已在本地快路径{verb_zh} {target}（回读：{res.get('readback')}）。"
+                elif res.get("pending_confirm"):
+                    reply = (
+                        f"{target} 属于高风险设备，需要二次确认。"
+                        f"单号 {res.get('confirm_id')}，验证码 {res.get('code', '已发送')}。"
+                    )
+                else:
+                    reply = f"本地快路径被安全策略拦截（{res.get('tier')}）：{res.get('reason')}。"
+                return {
+                    "ok": bool(res.get("ok")),
+                    "route": "local_control",
+                    "path": "local",
+                    "action_result": res,
+                    "reply": reply,
+                    "brain_calls": 0,
+                    "latency_ms": round((time.monotonic() - started) * 1000, 2),
+                }
+
         # Step 2: Slow Multi-Brain path (Doubao / DeepSeek / Qwen / Ollama / Mock).
         with self._lock:
             self.brain_calls += 1
+            if session_id is not None:
+                self._session_handed_off.add(session_id)
         tools = HOMEVOICE_TOOLS if self.config.brain.allow_tools else []
         brain_actor = f"brain:{self.brain.name}"
         try:

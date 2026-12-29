@@ -7,10 +7,10 @@ from pathlib import Path
 
 from homevoice.brains import create_brain
 from homevoice.executors import MockHomeExecutor
-from homevoice.gateway_server import create_server
+from homevoice.gateway_server import build_orchestrator_from_env, create_server, validate_gateway_security
 from homevoice.jarvis import JarvisOrchestrator
 from homevoice.mcp_bridge import handle_rpc_message
-from homevoice.security import load_jarvis_config
+from homevoice.security import JarvisConfig, PolicyConfig, load_jarvis_config
 
 
 def _http_json(method: str, url: str, payload: dict | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict]:
@@ -84,6 +84,136 @@ class GatewayAndMcpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(audit["chain_valid"])
         self.assertEqual(audit["count"], 3)
+
+    def test_chat_idempotency_and_conflict_http_409(self):
+        status, r1 = _http_json(
+            "POST",
+            self.base + "/v1/chat",
+            {"text": "打开客厅灯", "session_id": "http-s1", "turn_id": "t1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(r1["route"], "local_control")
+        self.assertEqual(self.executor.write_count, 1)
+
+        status, r2 = _http_json(
+            "POST",
+            self.base + "/v1/chat",
+            {"text": "打开客厅灯", "session_id": "http-s1", "turn_id": "t1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(r2.get("replayed"))
+        self.assertEqual(self.executor.write_count, 1)
+
+        status, conflict = _http_json(
+            "POST",
+            self.base + "/v1/chat",
+            {"text": "关闭客厅灯", "session_id": "http-s1", "turn_id": "t1"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(conflict["error"], "turn_id_conflict")
+
+    def test_uniform_bearer_auth_across_all_v1_endpoints(self):
+        token = "test-gateway-token-123"
+        auth_server = create_server(self.orchestrator, host="127.0.0.1", port=0, api_token=token, executor_name="mock")
+        auth_port = auth_server.server_address[1]
+        auth_base = f"http://127.0.0.1:{auth_port}"
+        auth_thread = threading.Thread(target=auth_server.serve_forever, daemon=True)
+        auth_thread.start()
+        try:
+            # Without token: all /v1/* endpoints must return 401.
+            self.assertEqual(_http_json("GET", auth_base + "/v1/audit/recent")[0], 401)
+            self.assertEqual(_http_json("POST", auth_base + "/v1/chat", {"text": "打开客厅灯"})[0], 401)
+            self.assertEqual(_http_json("POST", auth_base + "/v1/action", {"action": "devices.list", "params": {}})[0], 401)
+            self.assertEqual(_http_json("POST", auth_base + "/v1/confirm/abc", {"approve": False, "code": "000000"})[0], 401)
+
+            # Wrong token also returns 401.
+            bad_hdr = {"Authorization": "Bearer wrong-token"}
+            self.assertEqual(_http_json("POST", auth_base + "/v1/chat", {"text": "打开客厅灯"}, headers=bad_hdr)[0], 401)
+
+            # Valid token succeeds across endpoints.
+            ok_hdr = {"Authorization": f"Bearer {token}"}
+            self.assertEqual(_http_json("POST", auth_base + "/v1/chat", {"text": "打开客厅灯"}, headers=ok_hdr)[0], 200)
+            self.assertEqual(_http_json("POST", auth_base + "/v1/action", {"action": "devices.list", "params": {}}, headers=ok_hdr)[0], 200)
+            self.assertEqual(_http_json("GET", auth_base + "/v1/audit/recent", headers=ok_hdr)[0], 200)
+            self.assertEqual(_http_json("POST", auth_base + "/v1/confirm/missing", {"approve": False, "code": "000000"}, headers=ok_hdr)[0], 400)
+        finally:
+            auth_server.shutdown()
+            auth_server.server_close()
+            auth_thread.join(timeout=3)
+
+    def test_production_isolation_and_non_loopback_bind_guards(self):
+        # HA mode refuses allow_inline_demo_confirm=True.
+        with self.assertRaises(ValueError):
+            validate_gateway_security(
+                executor_name="homeassistant",
+                host="127.0.0.1",
+                api_token="tok",
+                allow_inline_demo_confirm=True,
+            )
+        with self.assertRaises(ValueError):
+            build_orchestrator_from_env(Path("examples/jarvis.example.json"), executor_override="homeassistant")
+
+        # Non-loopback bind without token is rejected by default.
+        with self.assertRaises(ValueError):
+            validate_gateway_security(
+                executor_name="mock",
+                host="0.0.0.0",
+                api_token="",
+                allow_inline_demo_confirm=True,
+                allow_unauthenticated_mock_demo=False,
+            )
+        # Flag never bypasses auth in homeassistant mode.
+        with self.assertRaises(ValueError):
+            validate_gateway_security(
+                executor_name="homeassistant",
+                host="0.0.0.0",
+                api_token="",
+                allow_inline_demo_confirm=False,
+                allow_unauthenticated_mock_demo=True,
+            )
+        # Allowed only for explicit mock demo.
+        validate_gateway_security(
+            executor_name="mock",
+            host="0.0.0.0",
+            api_token="",
+            allow_inline_demo_confirm=True,
+            allow_unauthenticated_mock_demo=True,
+        )
+
+    def test_tier2_webhook_fail_closed_503_via_http(self):
+        strict_policy = PolicyConfig(
+            read_entities=self.config.policy.read_entities,
+            safe_control_entities=self.config.policy.safe_control_entities,
+            confirm_required_entities=self.config.policy.confirm_required_entities,
+            protected_entities=self.config.policy.protected_entities,
+            allow_inline_demo_confirm=False,
+        )
+        strict_cfg = JarvisConfig(self.config.devices, strict_policy, self.config.brain)
+        strict_orch = JarvisOrchestrator(
+            strict_cfg,
+            MockHomeExecutor(self.config.devices),
+            create_brain("mock"),
+            alert_sender=lambda _: False,
+        )
+        srv = create_server(strict_orch, host="127.0.0.1", port=0, api_token="t", executor_name="mock")
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            status, body = _http_json(
+                "POST",
+                f"http://127.0.0.1:{port}/v1/action",
+                {"action": "ha.control", "params": {"entity_id": "switch.aquarium_heater", "service": "turn_on"}},
+                headers={"Authorization": "Bearer t"},
+            )
+            self.assertEqual(status, 503)
+            self.assertFalse(body["ok"])
+            self.assertNotIn("code", body)
+            self.assertEqual(body["error"], "alert_delivery_failed")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
 
     def test_mcp_bridge_rpc_flow(self):
         init = handle_rpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.orchestrator)
