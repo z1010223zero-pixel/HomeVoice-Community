@@ -680,7 +680,7 @@ class GadgetHub:
 
         if msg_type == "device_telemetry":
             telemetry: dict[str, Any] = {"updated_at": time.time()}
-            for key in ("battery_pct", "temp_c", "charging", "uptime_s"):
+            for key in ("battery_present", "battery_pct", "temp_c", "charging", "uptime_s"):
                 if key in msg:
                     telemetry[key] = msg[key]
             gadget.last_telemetry = telemetry

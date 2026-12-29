@@ -660,14 +660,20 @@ class RealtimeBridgeTests(unittest.TestCase):
 
         # allow_tools=False omits tools when starting Doubao session, and shutdown leaks no threads.
         tools_seen: list = []
+        audio_seen: list[bytes] = []
         started_evt = threading.Event()
+        got_audio_evt = threading.Event()
 
         class BlockingWS:
             async def send(self, data: bytes) -> None:
                 decoded = decode_realtime_frame(data)
                 if decoded["event_id"] == EVENT_START_SESSION:
                     tools_seen.append(decoded["payload"].get("dialog", {}).get("tools"))
-                started_evt.set()
+                    started_evt.set()
+                elif decoded["event_id"] == EVENT_TASK_REQUEST:
+                    audio_seen.append(decoded["payload"])
+                    if len(audio_seen) >= 2:
+                        got_audio_evt.set()
 
             async def recv(self) -> bytes | None:
                 await asyncio.sleep(30)
@@ -688,10 +694,62 @@ class RealtimeBridgeTests(unittest.TestCase):
         try:
             ws.send_text(json.dumps(_android_hello("shut-1")))
             ws.recv_frame()
-            # Push more frames than max_queue_frames=2 to verify bounded pending deque never blocks/raises.
-            for i in range(5):
-                ws.send_binary(encode_audio_frame(AUDIO_PREFIX_UPLINK, bytes([i]) * 640))
+            # Push 5 frames into max_queue_frames=2 bridge; assert oldest dropped and newest retained.
+            # Test directly with pending_uplink semantics while loop is paused on a thread event.
+            g_unit = ConnectedGadget(hello=_DummyGadget(device_id="q-unit").hello, conn=_DummyConn(closed=False))
+            bridge._active_gadget_check = None
+            unit_gate = threading.Event()
+            unit_started = threading.Event()
+            unit_audio: list[bytes] = []
+
+            class GatedWS:
+                async def send(self, data: bytes) -> None:
+                    decoded = decode_realtime_frame(data)
+                    if decoded["event_id"] == EVENT_TASK_REQUEST:
+                        unit_audio.append(decoded["payload"])
+                        if len(unit_audio) >= 2:
+                            unit_started.set()
+
+                async def recv(self) -> bytes | None:
+                    await asyncio.sleep(30)
+                    return None
+
+            @asynccontextmanager
+            async def gated_connector(_url, _headers):
+                yield GatedWS()
+
+            unit_bridge = GadgetRealtimeBridge(orch_auto, connector=gated_connector, max_queue_frames=2)
+            try:
+                loop = unit_bridge._ensure_loop()
+                assert loop is not None
+                loop.call_soon_threadsafe(lambda: (unit_started.is_set(), unit_gate.wait(timeout=1.0)))
+                time.sleep(0.05)
+                for i in range(5):
+                    unit_bridge.on_audio(g_unit, bytes([i]) * 640)
+                unit_gate.set()
+                self.assertTrue(unit_started.wait(timeout=2.0))
+                self.assertEqual(unit_audio, [bytes([3]) * 640, bytes([4]) * 640])
+            finally:
+                unit_gate.set()
+                unit_bridge.close()
+
+            ws.send_binary(encode_audio_frame(AUDIO_PREFIX_UPLINK, b"\x01" * 640))
+            ws.send_binary(encode_audio_frame(AUDIO_PREFIX_UPLINK, b"\x02" * 640))
             self.assertTrue(started_evt.wait(timeout=2.0))
+            self.assertTrue(got_audio_evt.wait(timeout=2.0))
+
+            # Device telemetry accepts battery_present=false without battery_pct/temp_c.
+            ws.send_text(json.dumps({"v": 1, "type": "device_telemetry", "battery_present": False, "charging": True}))
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                devs = [d for d in hub.list_devices() if d["device_id"] == "shut-1"]
+                if devs and devs[0]["telemetry"].get("battery_present") is False:
+                    break
+                time.sleep(0.02)
+            dev = next(d for d in hub.list_devices() if d["device_id"] == "shut-1")
+            self.assertIs(dev["telemetry"]["battery_present"], False)
+            self.assertNotIn("battery_pct", dev["telemetry"])
+            self.assertNotIn("temp_c", dev["telemetry"])
         finally:
             ws.close()
             server.shutdown()
@@ -700,6 +758,62 @@ class RealtimeBridgeTests(unittest.TestCase):
         self.assertEqual(tools_seen, [None])
         after_threads = {t.name for t in threading.enumerate()}
         self.assertNotIn("gadget-realtime-bridge", after_threads - before_threads)
+
+    def test_on_wake_switches_doubao_upstream_session_id(self):
+        config = load_jarvis_config(Path("examples/jarvis.example.json"))
+        orchestrator = JarvisOrchestrator(
+            config,
+            MockHomeExecutor(config.devices),
+            DoubaoRealtimeBrain(DoubaoRealtimeConfig(app_id="demo", access_token="demo")),
+        )
+        session_ids_seen: list[str] = []
+        second_started = threading.Event()
+
+        class TrackingWS:
+            async def send(self, data: bytes) -> None:
+                decoded = decode_realtime_frame(data)
+                if decoded["event_id"] == EVENT_START_SESSION:
+                    session_ids_seen.append(str(decoded["session_id"]))
+                    if len(session_ids_seen) >= 2:
+                        second_started.set()
+
+            async def recv(self) -> bytes | None:
+                await asyncio.sleep(30)
+                return None
+
+        @asynccontextmanager
+        async def fake_connector(_url, _headers):
+            yield TrackingWS()
+
+        bridge = GadgetRealtimeBridge(orchestrator, connector=fake_connector)
+        hub = GadgetHub(orchestrator, realtime_bridge=bridge)
+        token = "rewake-tok"
+        server = create_server(orchestrator, host="127.0.0.1", port=0, api_token=token, gadget_hub=hub)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            ws = connect_websocket("127.0.0.1", port, "/v1/gadget/ws", headers={"Authorization": f"Bearer {token}"})
+            try:
+                ws.send_text(json.dumps(_android_hello("rewake-1")))
+                ws.recv_frame()  # welcome
+                ws.send_text(json.dumps({"v": 1, "type": "wake_detected", "session_id": "sid-1", "turn_id": "t1"}))
+                ws.recv_frame()  # listening
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and "sid-1" not in session_ids_seen:
+                    time.sleep(0.02)
+                self.assertEqual(session_ids_seen, ["sid-1"])
+
+                ws.send_text(json.dumps({"v": 1, "type": "wake_detected", "session_id": "sid-2", "turn_id": "t2"}))
+                ws.recv_frame()  # listening
+                self.assertTrue(second_started.wait(timeout=2.0))
+                self.assertEqual(session_ids_seen, ["sid-1", "sid-2"])
+            finally:
+                ws.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
 
 
 if __name__ == "__main__":

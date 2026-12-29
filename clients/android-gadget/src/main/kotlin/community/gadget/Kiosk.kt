@@ -104,8 +104,9 @@ class Kiosk : Activity() {
             val blink = budget().animation && revision % 12 == 0
             avatar.text = if (blink) "–  –" else face
             status.text = "$title · ${Station.note}"
-            warning.text = "${Station.pct}%    ${Station.temp / 10.0}°C    " +
-                alarm(Station.pct, Station.temp, Station.plugged)
+            val warn = alarm(Station.pct, Station.temp, Station.plugged, Station.hasBattery)
+            warning.text = batteryStatus(Station.hasBattery, Station.pct, Station.temp) +
+                if (warn.isNotEmpty()) "    $warn" else ""
             start.text = if (Station.active == null) "选择模式并连接" else "切换连接"
             if ((Station.card?.expires ?: Long.MAX_VALUE) <= SystemClock.elapsedRealtime()) Station.card = null
             if (shown !== Station.card) showCard(Station.card)
@@ -207,7 +208,8 @@ class Kiosk : Activity() {
 
     private fun budget() = Budget(prefs.getBoolean("motion", true), prefs.getBoolean("vision", false),
         prefs.getBoolean("heavy", false)).limited(prefs.getBoolean("low", false) ||
-        getSystemService(ActivityManager::class.java).isLowRamDevice || Station.temp >= 420)
+        getSystemService(ActivityManager::class.java).isLowRamDevice ||
+        (Station.hasBattery && (Station.temp ?: Int.MIN_VALUE) >= 420))
 
     private fun settings() {
         val keys = listOf("low", "motion", "vision", "heavy", "boot")

@@ -191,6 +191,7 @@ class _BridgeSession:
     pending_uplink: deque[bytes]
     drain_scheduled: bool = False
     task: asyncio.Task[None] | None = None
+    upstream_session_id: str | None = None
     # The following fields are mutated strictly on the bridge asyncio event-loop thread.
     pcm_tail: bytearray = field(default_factory=bytearray)
     speaking: bool = False
@@ -354,6 +355,7 @@ class GadgetRealtimeBridge:
                 queue=asyncio.Queue(maxsize=self._max_queue_frames),
                 barge_in_event=asyncio.Event(),
                 pending_uplink=deque(maxlen=self._max_queue_frames),
+                upstream_session_id=gadget.active_session_id or None,
             )
             self._sessions[device_id] = session
 
@@ -380,6 +382,28 @@ class GadgetRealtimeBridge:
             pass
 
     def on_wake(self, gadget: ConnectedGadget) -> None:
+        if not self._is_gadget_active(gadget):
+            return
+        new_sid = gadget.active_session_id.strip() if isinstance(gadget.active_session_id, str) else ""
+        device_id = gadget.hello.device_id
+        stale: _BridgeSession | None = None
+        if self._accepts_session_ids and new_sid:
+            with self._lock:
+                existing = self._sessions.get(device_id)
+                loop = self._loop
+                if (
+                    existing is not None
+                    and existing.gadget is gadget
+                    and not existing.closed
+                    and existing.upstream_session_id
+                    and existing.upstream_session_id != new_sid
+                ):
+                    existing.closed = True
+                    existing.pending_uplink.clear()
+                    del self._sessions[device_id]
+                    stale = existing
+            if stale is not None and loop is not None and not loop.is_closed():
+                self._cancel_session_safely(loop, stale)
         session = self._get_or_create_session(gadget)
         if session is None:
             return
@@ -560,7 +584,12 @@ class GadgetRealtimeBridge:
         if isinstance(audio, bytes) and audio:
             src_rate = norm["audio_rate"] if isinstance(norm["audio_rate"], int) else self._default_output_rate
             dst_rate = gadget.hello.audio.sample_rate
-            if gadget.hello.audio.codec == "pcm_s16le" and isinstance(src_rate, int) and src_rate != dst_rate:
+            if (
+                gadget.hello.audio.codec == "pcm_s16le"
+                and gadget.hello.audio.channels == 1
+                and isinstance(src_rate, int)
+                and src_rate != dst_rate
+            ):
                 audio = resample_pcm16_mono(audio, src_rate, dst_rate)
             if audio:
                 # Emit speaking BEFORE the first audio frame so clients unmute after barge-in.
@@ -607,7 +636,9 @@ class GadgetRealtimeBridge:
             "tool_runner": _tool_runner,
         }
         if self._accepts_session_ids:
-            kwargs["session_id"] = gadget.active_session_id or f"gs-{secrets.token_hex(6)}"
+            sid = session.upstream_session_id or gadget.active_session_id or f"gs-{secrets.token_hex(6)}"
+            session.upstream_session_id = sid
+            kwargs["session_id"] = sid
             kwargs["connect_id"] = f"gc-{secrets.token_hex(6)}"
         if self._connector is not None:
             kwargs["connector"] = self._connector
