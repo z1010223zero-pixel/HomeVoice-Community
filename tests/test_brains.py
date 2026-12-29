@@ -48,6 +48,24 @@ class BrainTests(unittest.TestCase):
         self.assertIn("50%", r4.reply)
         self.assertEqual(len(seen), 4)
 
+    def test_mock_brain_zero_cross_room_fallback(self):
+        brain = create_brain("mock")
+        seen = []
+
+        def fake_runner(tc: ToolCall):
+            seen.append(tc)
+            return {"ok": True, "readback": "on"}
+
+        for prompt in (
+            "次卧空调调到二十六度",
+            "卧室灯亮度调到50%",
+            "空调调到24度",
+        ):
+            with self.subTest(prompt=prompt):
+                res = brain.chat([{"role": "user", "content": prompt}], HOMEVOICE_TOOLS, fake_runner)
+                self.assertEqual(res.tool_calls, [])
+        self.assertEqual(seen, [])
+
     def test_openai_compatible_doubao_tool_loop(self):
         calls = []
 

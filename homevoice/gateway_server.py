@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import secrets
@@ -11,9 +12,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .alerts import build_alert_sender_from_env
 from .brains.registry import create_brain, list_supported_brains
+from .env_loader import load_dotenv_file
 from .executors import DeviceExecutor, HomeAssistantExecutor, MockHomeExecutor
-from .jarvis import JarvisOrchestrator
+from .jarvis import JarvisOrchestrator, TurnConflictError
 from .security import JarvisConfig, load_jarvis_config
 
 _CONSOLE_HTML = r"""<!DOCTYPE html>
@@ -192,6 +195,42 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, 
     handler.wfile.write(body)
 
 
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower().strip("[]")
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def validate_gateway_security(
+    *,
+    executor_name: str,
+    host: str,
+    api_token: str,
+    allow_inline_demo_confirm: bool,
+    allow_unauthenticated_mock_demo: bool = False,
+) -> None:
+    """Enforce production isolation and refuse unsafe unauthenticated binds."""
+    if executor_name == "homeassistant" and allow_inline_demo_confirm:
+        raise ValueError(
+            "allow_inline_demo_confirm must be false when executor is homeassistant (fail-closed)"
+        )
+    if not _is_loopback_host(host) and not api_token.strip():
+        if executor_name == "mock" and allow_unauthenticated_mock_demo:
+            return
+        raise ValueError(
+            "HOMEVOICE_API_TOKEN is required when binding to a non-loopback host "
+            f"({host}); pass --allow-unauthenticated-mock-demo only for mock demos"
+        )
+
+
 def create_server(
     orchestrator: JarvisOrchestrator,
     *,
@@ -199,7 +238,16 @@ def create_server(
     port: int = 18780,
     api_token: str = "",
     executor_name: str = "mock",
+    allow_unauthenticated_mock_demo: bool = False,
 ) -> ThreadingHTTPServer:
+    validate_gateway_security(
+        executor_name=executor_name,
+        host=host,
+        api_token=api_token,
+        allow_inline_demo_confirm=orchestrator.config.policy.allow_inline_demo_confirm,
+        allow_unauthenticated_mock_demo=allow_unauthenticated_mock_demo,
+    )
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -233,6 +281,9 @@ def create_server(
                 })
                 return
             if parsed.path == "/v1/audit/recent":
+                if not self._authorized():
+                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
                 valid, count = orchestrator.audit.verify_chain()
                 limit = 20
                 if "limit=" in parsed.query:
@@ -252,7 +303,7 @@ def create_server(
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if parsed.path in ("/v1/action",) or parsed.path.startswith("/v1/confirm/"):
+            if parsed.path in ("/v1/chat", "/v1/action") or parsed.path.startswith("/v1/confirm/"):
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                     return
@@ -265,10 +316,30 @@ def create_server(
             if parsed.path == "/v1/chat":
                 text = body.get("text", "")
                 uncertain = body.get("uncertain", False)
+                session_id = body.get("session_id")
+                turn_id = body.get("turn_id")
                 if type(uncertain) is not bool:
                     _send_json(self, 400, {"ok": False, "error": "uncertain must be boolean"})
                     return
-                result = orchestrator.handle_text(str(text), uncertain=uncertain)
+                if session_id is not None and not isinstance(session_id, str):
+                    _send_json(self, 400, {"ok": False, "error": "session_id must be a string"})
+                    return
+                if turn_id is not None and not isinstance(turn_id, str):
+                    _send_json(self, 400, {"ok": False, "error": "turn_id must be a string"})
+                    return
+                try:
+                    result = orchestrator.handle_text(
+                        str(text),
+                        uncertain=uncertain,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                    )
+                except TurnConflictError as exc:
+                    _send_json(self, 409, {"ok": False, "error": "turn_id_conflict", "reason": str(exc)})
+                    return
+                except ValueError as exc:
+                    _send_json(self, 400, {"ok": False, "error": str(exc)})
+                    return
                 _send_json(self, 200, result)
                 return
 
@@ -301,6 +372,10 @@ def build_orchestrator_from_env(
 ) -> tuple[JarvisOrchestrator, str]:
     config: JarvisConfig = load_jarvis_config(config_path)
     exec_mode = (executor_override or os.getenv("HOMEVOICE_EXECUTOR", "mock")).strip().lower()
+    if exec_mode == "homeassistant" and config.policy.allow_inline_demo_confirm:
+        raise ValueError(
+            "allow_inline_demo_confirm must be false when executor is homeassistant (fail-closed)"
+        )
     executor: DeviceExecutor
     if exec_mode == "homeassistant":
         executor = HomeAssistantExecutor(
@@ -316,22 +391,31 @@ def build_orchestrator_from_env(
     brain_name = (brain_override or os.getenv("HOMEVOICE_BRAIN") or config.brain.provider).strip().lower()
     brain = create_brain(brain_name)
     audit_file = os.getenv("HOMEVOICE_AUDIT_PATH")
+    alert_sender = build_alert_sender_from_env()
     orchestrator = JarvisOrchestrator(
         config,
         executor,
         brain,
         audit_path=Path(audit_file) if audit_file else None,
+        alert_sender=alert_sender,
     )
     return orchestrator, exec_mode
 
 
 def main() -> None:
+    load_dotenv_file()
     parser = argparse.ArgumentParser(description="HomeVoice Jarvis Zero-Trust Gateway & Demo Console")
     parser.add_argument("--config", type=Path, default=Path(os.getenv("HOMEVOICE_CONFIG", "examples/jarvis.example.json")))
     parser.add_argument("--host", default=os.getenv("HOMEVOICE_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("HOMEVOICE_PORT", "18780")))
     parser.add_argument("--brain", default=None, help="Override brain provider (mock, doubao, deepseek, qwen, openai, ollama)")
     parser.add_argument("--executor", default=None, help="Override executor (mock, homeassistant)")
+    parser.add_argument(
+        "--allow-unauthenticated-mock-demo",
+        action="store_true",
+        default=_env_flag("HOMEVOICE_ALLOW_UNAUTHENTICATED_MOCK_DEMO"),
+        help="Allow non-loopback bind without HOMEVOICE_API_TOKEN (mock executor only)",
+    )
     args = parser.parse_args()
 
     orchestrator, exec_mode = build_orchestrator_from_env(
@@ -346,6 +430,7 @@ def main() -> None:
         port=args.port,
         api_token=api_token,
         executor_name=exec_mode,
+        allow_unauthenticated_mock_demo=args.allow_unauthenticated_mock_demo,
     )
     print(f"HomeVoice Jarvis Gateway listening on http://{args.host}:{args.port} (brain={orchestrator.brain.name}, executor={exec_mode})")
     try:

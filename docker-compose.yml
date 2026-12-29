@@ -10,6 +10,8 @@ services:
       HOMEVOICE_HOST: "0.0.0.0"
       HOMEVOICE_PORT: "18780"
       HOMEVOICE_AUDIT_PATH: "/data/audit.jsonl"
+      # Only honored when HOMEVOICE_EXECUTOR=mock; homeassistant mode always requires HOMEVOICE_API_TOKEN.
+      HOMEVOICE_ALLOW_UNAUTHENTICATED_MOCK_DEMO: "${HOMEVOICE_ALLOW_UNAUTHENTICATED_MOCK_DEMO:-true}"
     ports:
       - "127.0.0.1:18780:18780"
     volumes:
