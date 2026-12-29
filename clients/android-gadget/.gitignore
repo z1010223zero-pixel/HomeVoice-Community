@@ -1,0 +1,5 @@
+.kotlin/
+.idea/
+*.apk
+*.aab
+*.iml
