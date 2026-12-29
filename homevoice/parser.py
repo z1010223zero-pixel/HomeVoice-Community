@@ -25,6 +25,7 @@ _GUARD_QUESTION = re.compile(
 _GUARD_MULTI_OR_COND = re.compile(
     r"如果|要是|假如|等到|以后|之后|明天|后天|今晚|明早|然后|同时|并且|以及|或者|还是|顺便|先.{0,12}再|再"
 )
+_CHAT_ONLY_MASK = re.compile(r"开心|开个?玩笑|开始|开会|开车|关于|关系|关心|玄关")
 _CHAT_MASK = re.compile(r"开心|开个?玩笑|开始|开会|开车|关于|关系|关心|玄关|开着|关着|开了吗|关了吗")
 _CONTROL_INTENT = re.compile(
     r"开|关|亮度|调亮|调暗|变亮|变暗|亮一点|暗一点|亮些|暗些|色温|暖光|冷光|白光|黄光|开尔文|kelvin|"
@@ -59,7 +60,8 @@ def extract_mentioned_rooms(text: str) -> list[str]:
 
 
 def _has_control_intent(text: str, aliases: dict[str, list[str]]) -> bool:
-    masked = _CHAT_MASK.sub("", text)
+    neg_present = bool(_ACTION_NEGATIVE.search(text))
+    masked = _CHAT_ONLY_MASK.sub("", text) if neg_present else _CHAT_MASK.sub("", text)
     if _CONTROL_INTENT.search(masked):
         return True
     if any(alias in masked for alias in aliases if len(alias) >= 2):
@@ -134,7 +136,7 @@ def parse(
 ) -> tuple[str, str | None, str | None]:
     """Allow one explicit action on one uniquely configured device."""
     text = text.strip()
-    intent = _CHAT_MASK.sub("", text)
+    intent = _CHAT_ONLY_MASK.sub("", text) if _NEGATIVE.search(text) else _CHAT_MASK.sub("", text)
     if "开" not in intent and "关" not in intent:
         return "chat", None, None
     if _NEGATIVE.search(text):

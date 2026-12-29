@@ -313,6 +313,7 @@ def create_server(
                     _send_json(self, 400, {"ok": False, "error": str(exc)})
                     return
                 accept_key = compute_accept_key(sec_key)
+                self.protocol_version = "HTTP/1.1"
                 self.send_response(101, "Switching Protocols")
                 self.send_header("Upgrade", "websocket")
                 self.send_header("Connection", "Upgrade")

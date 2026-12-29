@@ -101,11 +101,13 @@ def extract_tool_calls(server_msg: dict[str, Any]) -> list[ToolCall]:
     for raw in tool_call_obj.get("functionCalls") or []:
         if not isinstance(raw, dict):
             continue
+        raw_args = raw.get("args")
+        safe_args = dict(raw_args) if isinstance(raw_args, dict) else {}
         calls.append(
             ToolCall(
                 call_id=str(raw.get("id") or ""),
                 name=str(raw.get("name") or ""),
-                arguments=dict(raw.get("args") or {}),
+                arguments=safe_args,
             )
         )
     return calls
@@ -158,7 +160,7 @@ class GeminiLiveBrain:
         else:
             ctx = connector(self.websocket_url(), {})
 
-        out_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         done_sending = asyncio.Event()
 
         async with ctx as ws:
@@ -167,22 +169,31 @@ class GeminiLiveBrain:
             async def _barge_in_watcher() -> None:
                 if barge_in_event is None:
                     return
-                while not done_sending.is_set():
-                    try:
-                        await asyncio.wait_for(barge_in_event.wait(), timeout=0.05)
-                    except asyncio.TimeoutError:
-                        continue
-                    barge_in_event.clear()
-                    await ws.send(json.dumps(build_interrupt_message(), ensure_ascii=False))
-                    await out_queue.put({"type": "barge_in_sent"})
+                try:
+                    while not done_sending.is_set():
+                        try:
+                            await asyncio.wait_for(barge_in_event.wait(), timeout=0.05)
+                        except asyncio.TimeoutError:
+                            continue
+                        barge_in_event.clear()
+                        await ws.send(json.dumps(build_interrupt_message(), ensure_ascii=False))
+                        await out_queue.put(("event", {"type": "barge_in_sent"}))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await out_queue.put(("error", exc))
 
             async def _sender() -> None:
                 try:
                     async for chunk in audio_chunks:
                         await ws.send(json.dumps(build_audio_input_message(chunk), ensure_ascii=False))
+                    await ws.send(json.dumps(build_interrupt_message(), ensure_ascii=False))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await out_queue.put(("error", exc))
                 finally:
                     done_sending.set()
-                    await ws.send(json.dumps(build_interrupt_message(), ensure_ascii=False))
 
             async def _receiver() -> None:
                 try:
@@ -193,30 +204,36 @@ class GeminiLiveBrain:
                         msg = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
                         if not isinstance(msg, dict):
                             continue
-                        await out_queue.put(msg)
+                        await out_queue.put(("event", msg))
                         calls = extract_tool_calls(msg)
                         for call in calls:
                             if not self.config.allow_home_tools:
-                                await out_queue.put({"type": "tool_blocked", "call_id": call.call_id, "name": call.name})
+                                await out_queue.put(("event", {"type": "tool_blocked", "call_id": call.call_id, "name": call.name}))
                                 continue
                             if tool_runner is not None:
                                 res = await asyncio.to_thread(tool_runner, call)
                                 await ws.send(
                                     json.dumps(build_tool_response_message(call.call_id, call.name, res), ensure_ascii=False)
                                 )
+                except asyncio.CancelledError:
+                    raise
                 except (StopAsyncIteration, EOFError):
                     pass
+                except Exception as exc:
+                    await out_queue.put(("error", exc))
                 finally:
-                    await out_queue.put(None)
+                    await out_queue.put(("eof", None))
 
             sender_task = asyncio.create_task(_sender())
             receiver_task = asyncio.create_task(_receiver())
             barge_task = asyncio.create_task(_barge_in_watcher())
             try:
                 while True:
-                    item = await out_queue.get()
-                    if item is None:
+                    kind, item = await out_queue.get()
+                    if kind == "eof":
                         break
+                    if kind == "error":
+                        raise item
                     yield item
             finally:
                 done_sending.set()

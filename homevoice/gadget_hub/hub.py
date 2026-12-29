@@ -92,6 +92,7 @@ class GadgetHub:
         self.session_timeout_s = int(session_timeout_s)
         self.audio_handler = audio_handler
         self._devices: dict[str, ConnectedGadget] = {}
+        self._dnd_states: dict[str, bool] = {}
         self._lock = threading.Lock()
 
     def list_devices(self) -> list[dict[str, Any]]:
@@ -106,6 +107,7 @@ class GadgetHub:
             if gadget is None:
                 return {"ok": False, "status": 404, "error": "device_offline"}
             gadget.dnd_active = dnd_active
+            self._dnd_states[device_id] = dnd_active
         return {"ok": True, "status": 200, "device_id": device_id, "dnd_active": dnd_active}
 
     def close_all(self) -> None:
@@ -157,6 +159,14 @@ class GadgetHub:
         except ValueError as exc:
             return {"ok": False, "status": 400, "error": "invalid_push_request", "reason": str(exc)}
 
+        # Decode optional audio payload before sending any frame to prevent partial delivery.
+        audio_bytes: bytes | None = None
+        if req.audio_b64:
+            try:
+                audio_bytes = base64.b64decode(req.audio_b64, validate=True)
+            except ValueError:
+                return {"ok": False, "status": 400, "error": "invalid_audio_b64"}
+
         with self._lock:
             gadget = self._devices.get(device_id)
         if gadget is None:
@@ -164,22 +174,25 @@ class GadgetHub:
         if not gadget.hello.capabilities.proactive_push:
             return {"ok": False, "status": 409, "error": "proactive_push_unsupported"}
 
-        if req.priority == "urgent" and req.source_agent not in self.urgent_push_agents:
-            self.orchestrator.audit.append(
-                actor=f"agent:{req.source_agent}",
-                action="gadget.push",
-                tier=Tier.TIER_X_FORBIDDEN,
-                outcome="denied",
-                reason="source_agent not allowlisted for urgent push",
-                params={"device_id": device_id, "push_id": req.push_id, "priority": req.priority},
-            )
-            return {"ok": False, "status": 403, "error": "urgent_push_forbidden"}
-
         suppressed_by_dnd = (
             gadget.dnd_active
             and req.priority != "urgent"
             and (req.priority == "low" or req.respect_dnd)
         )
+        # Any push that attempts to break through DND (urgent or respect_dnd=False) or uses
+        # priority="urgent" MUST come from an allowlisted source_agent.
+        requires_urgent_allowlist = req.priority == "urgent" or (gadget.dnd_active and not suppressed_by_dnd)
+        if requires_urgent_allowlist and req.source_agent not in self.urgent_push_agents:
+            self.orchestrator.audit.append(
+                actor=f"agent:{req.source_agent}",
+                action="gadget.push",
+                tier=Tier.TIER_X_FORBIDDEN,
+                outcome="denied",
+                reason="source_agent not allowlisted for urgent/DND-override push",
+                params={"device_id": device_id, "push_id": req.push_id, "priority": req.priority},
+            )
+            return {"ok": False, "status": 403, "error": "urgent_push_forbidden"}
+
         if suppressed_by_dnd:
             card_sent = False
             if req.card is not None and gadget.hello.capabilities.screen:
@@ -194,7 +207,7 @@ class GadgetHub:
                         "ttl_s": int(req.card.get("ttl_s", 300)),
                     })
                     card_sent = True
-                except (OSError, ValueError, TypeError):
+                except OSError:
                     return {"ok": False, "status": 503, "error": "send_failed"}
             self.orchestrator.audit.append(
                 actor=f"agent:{req.source_agent}",
@@ -216,11 +229,8 @@ class GadgetHub:
 
         try:
             gadget.send_json(build_proactive_push(req))
-            if req.audio_b64:
-                audio_bytes = base64.b64decode(req.audio_b64, validate=True)
+            if audio_bytes is not None:
                 gadget.send_audio(audio_bytes)
-        except ValueError:
-            return {"ok": False, "status": 400, "error": "invalid_audio_b64"}
         except OSError:
             return {"ok": False, "status": 503, "error": "send_failed"}
 
@@ -257,9 +267,10 @@ class GadgetHub:
                 conn.send_text(json.dumps(build_error("invalid_hello", str(exc)), ensure_ascii=False))
                 return
 
-            gadget = ConnectedGadget(hello=hello, conn=conn)
             old_conn: WebSocketConnection | None = None
             with self._lock:
+                persisted_dnd = self._dnd_states.get(hello.device_id, False)
+                gadget = ConnectedGadget(hello=hello, conn=conn, dnd_active=persisted_dnd)
                 previous = self._devices.get(hello.device_id)
                 if previous is not None:
                     old_conn = previous.conn
@@ -300,7 +311,9 @@ class GadgetHub:
                     current = self._devices.get(gadget.hello.device_id)
                     if current is gadget:
                         del self._devices[gadget.hello.device_id]
-                for evt, box in list(gadget.pending_tools.values()):
+                    pending = list(gadget.pending_tools.values())
+                    gadget.pending_tools.clear()
+                for evt, box in pending:
                     box.setdefault("error", "device_disconnected")
                     evt.set()
             conn.close()
@@ -385,15 +398,21 @@ class GadgetHub:
 
         if msg_type == "tool_result":
             call_id = msg.get("call_id")
-            if isinstance(call_id, str) and call_id in gadget.pending_tools:
-                evt, box = gadget.pending_tools.pop(call_id)
-                box.update(msg)
-                evt.set()
+            if isinstance(call_id, str):
+                with self._lock:
+                    entry = gadget.pending_tools.pop(call_id, None)
+                if entry is not None:
+                    evt, box = entry
+                    box.update(msg)
+                    evt.set()
             return
 
         gadget.send_json(build_error("unknown_type", f"unsupported message type: {msg_type}"))
 
     def _handle_ui_action(self, gadget: ConnectedGadget, msg: dict[str, Any]) -> None:
+        if not gadget.hello.capabilities.screen:
+            gadget.send_json(build_error("screen_disabled", "device did not declare screen capability"))
+            return
         if msg.get("action") != "tier2_confirm":
             gadget.send_json(build_error("unsupported_ui_action", str(msg.get("action"))))
             return
@@ -401,8 +420,11 @@ class GadgetHub:
         if type(approve) is not bool:
             gadget.send_json(build_error("approve_must_be_boolean", "approve must be strict boolean"))
             return
+        code = msg.get("code")
+        if type(code) is not str:
+            gadget.send_json(build_error("invalid_code", "code must be a string"))
+            return
         confirm_id = str(msg.get("confirm_id", ""))
-        code = str(msg.get("code", ""))
         res = self.orchestrator.confirm_action(
             confirm_id,
             approve=approve,

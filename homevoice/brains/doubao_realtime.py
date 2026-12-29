@@ -67,7 +67,9 @@ def _extract_realtime_tool_calls(decoded: dict[str, Any]) -> list[ToolCall]:
                 args = json.loads(args)
             except ValueError:
                 args = {}
-        calls.append(ToolCall(call_id=str(raw.get("call_id") or raw.get("id") or ""), name=name, arguments=dict(args or {})))
+        if not isinstance(args, dict):
+            args = {}
+        calls.append(ToolCall(call_id=str(raw.get("call_id") or raw.get("id") or ""), name=name, arguments=dict(args)))
     return calls
 
 
@@ -256,7 +258,7 @@ class DoubaoRealtimeBrain:
         else:
             ctx = connector(self.config.url, self.build_auth_headers(connect_id))
 
-        out_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         done_sending = asyncio.Event()
 
         async with ctx as ws:
@@ -267,20 +269,25 @@ class DoubaoRealtimeBrain:
             async def _barge_in_watcher() -> None:
                 if barge_in_event is None:
                     return
-                while not done_sending.is_set():
-                    try:
-                        await asyncio.wait_for(barge_in_event.wait(), timeout=0.05)
-                    except asyncio.TimeoutError:
-                        continue
-                    barge_in_event.clear()
-                    await ws.send(
-                        encode_realtime_frame(
-                            EVENT_CHAT_TTS_CANCEL,
-                            json.dumps({"reason": "barge_in"}).encode("utf-8"),
-                            session_id=session_id,
+                try:
+                    while not done_sending.is_set():
+                        try:
+                            await asyncio.wait_for(barge_in_event.wait(), timeout=0.05)
+                        except asyncio.TimeoutError:
+                            continue
+                        barge_in_event.clear()
+                        await ws.send(
+                            encode_realtime_frame(
+                                EVENT_CHAT_TTS_CANCEL,
+                                json.dumps({"reason": "barge_in"}).encode("utf-8"),
+                                session_id=session_id,
+                            )
                         )
-                    )
-                    await out_queue.put({"type": "barge_in_sent", "session_id": session_id})
+                        await out_queue.put(("event", {"type": "barge_in_sent", "session_id": session_id}))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await out_queue.put(("error", exc))
 
             async def _sender() -> None:
                 try:
@@ -288,10 +295,14 @@ class DoubaoRealtimeBrain:
                         await ws.send(
                             encode_realtime_frame(EVENT_TASK_REQUEST, chunk, session_id=session_id, is_audio=True)
                         )
-                finally:
-                    done_sending.set()
                     await ws.send(encode_realtime_frame(EVENT_FINISH_SESSION, b"{}", session_id=session_id))
                     await ws.send(encode_realtime_frame(EVENT_FINISH_CONNECTION, b"{}"))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await out_queue.put(("error", exc))
+                finally:
+                    done_sending.set()
 
             async def _receiver() -> None:
                 try:
@@ -301,24 +312,30 @@ class DoubaoRealtimeBrain:
                             break
                         if isinstance(raw, bytes):
                             decoded = decode_realtime_frame(raw)
-                            await out_queue.put(decoded)
+                            await out_queue.put(("event", decoded))
                             if tool_runner is not None:
                                 for call in _extract_realtime_tool_calls(decoded):
                                     res = await asyncio.to_thread(tool_runner, call)
                                     await ws.send(encode_tool_result_frame(call.call_id, res, session_id=session_id))
+                except asyncio.CancelledError:
+                    raise
                 except (StopAsyncIteration, EOFError):
                     pass
+                except Exception as exc:
+                    await out_queue.put(("error", exc))
                 finally:
-                    await out_queue.put(None)
+                    await out_queue.put(("eof", None))
 
             sender_task = asyncio.create_task(_sender())
             receiver_task = asyncio.create_task(_receiver())
             barge_task = asyncio.create_task(_barge_in_watcher())
             try:
                 while True:
-                    item = await out_queue.get()
-                    if item is None:
+                    kind, item = await out_queue.get()
+                    if kind == "eof":
                         break
+                    if kind == "error":
+                        raise item
                     yield item
             finally:
                 done_sending.set()

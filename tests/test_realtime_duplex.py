@@ -149,6 +149,66 @@ class RealtimeDuplexTests(unittest.IsolatedAsyncioTestCase):
         sent_objs = [json.loads(m) for m in fake_ws2.sent if isinstance(m, str)]
         self.assertTrue(any("toolResponse" in obj for obj in sent_objs))
 
+    async def test_realtime_error_propagation_and_malformed_tool_args(self):
+        class _BoomWS:
+            def __init__(self):
+                self.sent = []
+
+            async def send(self, frame):
+                self.sent.append(frame)
+
+            async def recv(self):
+                await asyncio.sleep(0.005)
+                raise ValueError("corrupt frame")
+
+        boom_ws = _BoomWS()
+
+        @asynccontextmanager
+        async def boom_connector(_url, _headers):
+            yield boom_ws
+
+        async def slow_audio():
+            yield b"\x01\x02"
+            await asyncio.sleep(1.0)
+
+        brain = DoubaoRealtimeBrain(DoubaoRealtimeConfig(app_id="a", access_token="t"))
+        with self.assertRaises(ValueError):
+            async for _ in brain.stream_session(slow_audio(), session_id="s-err", connect_id="c-err", connector=boom_connector):
+                pass
+        # Start frames + optional first audio chunk only; NO finish frames on abort.
+        sent_ids = [decode_realtime_frame(f)["event_id"] for f in boom_ws.sent]
+        self.assertEqual(sent_ids[:2], [1, 100])
+        self.assertNotIn(102, sent_ids)
+        self.assertNotIn(2, sent_ids)
+
+        # Malformed non-dict tool args on Gemini must not crash receiver or bypass tool_blocked.
+        bad_tool_msg = json.dumps({
+            "toolCall": {
+                "functionCalls": [{"id": "g-bad", "name": "home_control_device", "args": ["bad"]}]
+            }
+        })
+        fake_ws = _FakeDuplexWS([bad_tool_msg])
+
+        @asynccontextmanager
+        async def bad_connector(_url, _headers):
+            yield fake_ws
+
+        async def short_audio():
+            yield b"\x01\x02"
+
+        called = []
+        iso_brain = GeminiLiveBrain(GeminiLiveConfig(api_key="k", allow_home_tools=False))
+        events = []
+        async for ev in iso_brain.stream_session(
+            short_audio(),
+            tools=HOMEVOICE_TOOLS,
+            tool_runner=lambda tc: called.append(tc),
+            connector=bad_connector,
+        ):
+            events.append(ev)
+        self.assertEqual(called, [])
+        self.assertTrue(any(e.get("type") == "tool_blocked" for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()

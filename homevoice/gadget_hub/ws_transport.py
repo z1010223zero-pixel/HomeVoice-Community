@@ -45,8 +45,8 @@ def parse_upgrade_headers(headers: Mapping[str, str]) -> str:
     if "upgrade" not in conn_tokens:
         raise WebSocketProtocolError("missing Connection: Upgrade header")
     version = lowered.get("sec-websocket-version", "")
-    if version and version != "13":
-        raise WebSocketProtocolError(f"unsupported Sec-WebSocket-Version: {version}")
+    if version != "13":
+        raise WebSocketProtocolError(f"missing or unsupported Sec-WebSocket-Version: {version}")
     sec_key = lowered.get("sec-websocket-key", "")
     if not sec_key:
         raise WebSocketProtocolError("missing Sec-WebSocket-Key header")
@@ -237,6 +237,10 @@ class WebSocketConnection:
                 self.close(code=1003, reason="unsupported opcode")
                 raise WebSocketProtocolError(f"unsupported opcode: {opcode}")
 
+            if frag_opcode is not None:
+                self.close(code=1002, reason="interleaved data frame")
+                raise WebSocketProtocolError("expected continuation frame before new data frame")
+
             if fin:
                 return opcode, payload
 
@@ -313,7 +317,7 @@ def connect_websocket(
     header_lines = head_bytes.decode("iso-8859-1").split("\r\n")
     status_line = header_lines[0]
     parts = status_line.split(" ", 2)
-    if len(parts) < 2 or parts[1] != "101":
+    if len(parts) < 2 or parts[0] != "HTTP/1.1" or parts[1] != "101":
         sock.close()
         raise WebSocketError(f"WebSocket upgrade rejected: {status_line}")
 

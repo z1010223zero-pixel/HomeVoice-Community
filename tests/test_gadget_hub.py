@@ -43,7 +43,8 @@ def _http_json(method: str, url: str, payload: dict | None = None, headers: dict
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
+        with exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 def _sample_hello(device_id: str = "desk-linux-01", *, screen: bool = True, camera: bool = False) -> dict:
@@ -97,6 +98,13 @@ class WebSocketFramingTests(unittest.TestCase):
         self.assertEqual(key, "dGhlIHNhbXBsZSBub25jZQ==")
         with self.assertRaises(WebSocketProtocolError):
             parse_upgrade_headers({"Upgrade": "h2c", "Connection": "Upgrade"})
+        # Missing Sec-WebSocket-Version must be rejected per RFC 6455.
+        with self.assertRaises(WebSocketProtocolError):
+            parse_upgrade_headers({
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            })
 
     def test_rejects_unmasked_and_oversized_client_frames(self):
         a, b = socket.socketpair()
@@ -114,6 +122,20 @@ class WebSocketFramingTests(unittest.TestCase):
         try:
             server_ws = WebSocketConnection(b, require_masked=True, max_frame_bytes=16)
             a.sendall(encode_frame(OPCODE_BINARY, b"x" * 32, mask=True))
+            with self.assertRaises(WebSocketProtocolError):
+                server_ws.recv_frame()
+        finally:
+            a.close()
+            b.close()
+
+        # Interleaved non-continuation data frame during fragmentation must raise 1002.
+        a, b = socket.socketpair()
+        try:
+            server_ws = WebSocketConnection(b, require_masked=True, max_frame_bytes=64)
+            # First fragment: FIN=0, opcode=TEXT, masked, len=3, payload="abc"
+            a.sendall(bytes([0x01, 0x83, 0, 0, 0, 0]) + b"abc")
+            # Interleaved full TEXT frame: FIN=1, opcode=TEXT
+            a.sendall(encode_frame(OPCODE_TEXT, b"interrupt", mask=True))
             with self.assertRaises(WebSocketProtocolError):
                 server_ws.recv_frame()
         finally:
@@ -296,6 +318,36 @@ class GadgetHubIntegrationTests(unittest.TestCase):
             self.assertEqual(st, 403)
             self.assertEqual(res_403["error"], "urgent_push_forbidden")
 
+            # Invalid audio_b64 must return 400 BEFORE sending any frame.
+            st, bad_audio = _http_json(
+                "POST",
+                f"{self.base}/v1/devices/desk-push/push",
+                {"source_agent": "workflow", "speak_text": "nope", "audio_b64": "!!!NOT_BASE64!!!"},
+                headers=self.headers,
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(bad_audio["error"], "invalid_audio_b64")
+
+            # Invalid card.ttl_s must return 400 instead of 503.
+            st, bad_ttl = _http_json(
+                "POST",
+                f"{self.base}/v1/devices/desk-push/push",
+                {"source_agent": "workflow", "card": {"title": "bad", "body": "x", "ttl_s": "not-an-int"}},
+                headers=self.headers,
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(bad_ttl["error"], "invalid_push_request")
+
+            # Unauthorized respect_dnd=False attempt while DND is active must return 403.
+            st, res_dnd_bypass = _http_json(
+                "POST",
+                f"{self.base}/v1/devices/desk-push/push",
+                {"source_agent": "untrusted-agent", "priority": "normal", "respect_dnd": False, "speak_text": "wake"},
+                headers=self.headers,
+            )
+            self.assertEqual(st, 403)
+            self.assertEqual(res_dnd_bypass["error"], "urgent_push_forbidden")
+
             # Allowlisted urgent push breaks through DND.
             st, res_urgent = _http_json(
                 "POST",
@@ -310,6 +362,15 @@ class GadgetHubIntegrationTests(unittest.TestCase):
             self.assertEqual(json.loads(urgent_raw.decode("utf-8"))["priority"], "urgent")
         finally:
             ws.close()
+
+        # Reconnecting must preserve persisted DND state.
+        ws2 = connect_websocket("127.0.0.1", self.port, "/v1/gadget/ws", headers=self.headers)
+        try:
+            ws2.send_text(json.dumps(_sample_hello("desk-push", screen=True)))
+            _, w2_raw = ws2.recv_frame()
+            self.assertTrue(json.loads(w2_raw.decode("utf-8"))["dnd_active"])
+        finally:
+            ws2.close()
 
     def test_tier2_confirm_card_and_ui_action_strict_boolean(self):
         ws = connect_websocket("127.0.0.1", self.port, "/v1/gadget/ws", headers=self.headers)

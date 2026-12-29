@@ -88,6 +88,8 @@ class JarvisOrchestratorTests(unittest.TestCase):
             ("客厅灯不要变亮", "reject"),
             ("客厅灯别变暗", "reject"),
             ("明天把客厅灯亮度调到50%", "clarify"),
+            ("别开着客厅灯", "reject"),
+            ("不要关着空调", "reject"),
         ]
         rogue_exec = MockHomeExecutor(self.config.devices)
         rogue_jarvis = JarvisOrchestrator(self.config, rogue_exec, _RogueBrain())

@@ -76,8 +76,8 @@ def _require_int(raw: Any, field_name: str, default: int, *, minimum: int, maxim
 
 def encode_audio_frame(direction_byte: int, payload: bytes) -> bytes:
     """Prefix raw audio bytes with the 1-byte direction header (0x01 uplink / 0x02 downlink)."""
-    if direction_byte not in (AUDIO_PREFIX_UPLINK, AUDIO_PREFIX_DOWNLINK):
-        raise ValueError(f"invalid audio direction byte: {direction_byte:#x}")
+    if type(direction_byte) is not int or direction_byte not in (AUDIO_PREFIX_UPLINK, AUDIO_PREFIX_DOWNLINK):
+        raise ValueError(f"invalid audio direction byte: {direction_byte!r}")
     return bytes([direction_byte]) + bytes(payload)
 
 
@@ -100,8 +100,8 @@ def parse_hello(msg: dict[str, Any]) -> GadgetHello:
         raise ValueError(f"unsupported protocol version: {version}")
 
     device_id = msg.get("device_id")
-    if not isinstance(device_id, str) or not device_id.strip():
-        raise ValueError("device_id must be a non-empty string")
+    if not isinstance(device_id, str) or not device_id.strip() or "/" in device_id or len(device_id.strip()) > 128:
+        raise ValueError("device_id must be a non-empty string (<=128 chars, no '/')")
     device_type = msg.get("device_type")
     if not isinstance(device_type, str) or device_type not in VALID_DEVICE_TYPES:
         raise ValueError(f"unsupported device_type: {device_type}")
@@ -172,8 +172,11 @@ def parse_push_request(body: dict[str, Any], *, default_push_id: str) -> Proacti
     if not isinstance(speak_text, str):
         raise ValueError("speak_text must be a string")
     card = body.get("card")
-    if card is not None and not isinstance(card, dict):
-        raise ValueError("card must be a JSON object")
+    if card is not None:
+        if not isinstance(card, dict):
+            raise ValueError("card must be a JSON object")
+        if "ttl_s" in card and (type(card["ttl_s"]) is not int or not (1 <= card["ttl_s"] <= 86400)):
+            raise ValueError("card.ttl_s must be an integer in [1, 86400]")
     audio_b64 = body.get("audio_b64")
     if audio_b64 is not None and not isinstance(audio_b64, str):
         raise ValueError("audio_b64 must be a base64 string")
