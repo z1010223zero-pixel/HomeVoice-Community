@@ -62,7 +62,7 @@ def _extract_kelvin(text: str) -> int | None:
     if m:
         return int(m.group(1))
     if "开尔文" in text:
-        mz = re.search(r"([二三四五六])千(?:([一二三四五六七八九两])百)?\s*开尔文", text)
+        mz = re.search(r"([二三四五六两])千(?:([一二三四五六七八九两])百)?\s*开尔文", text)
         if mz:
             base = _ZH_DIGIT[mz.group(1)] * 1000
             if mz.group(2):
