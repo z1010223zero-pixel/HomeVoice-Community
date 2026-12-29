@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import secrets
+import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -237,13 +238,51 @@ def validate_gateway_security(
         )
 
 
+def build_tls_context(tls_cert: Path | None, tls_key: Path | None) -> ssl.SSLContext | None:
+    """Build a TLS 1.2+ server SSLContext when both cert and key paths are provided."""
+    if tls_cert is None and tls_key is None:
+        return None
+    if tls_cert is None or tls_key is None:
+        raise ValueError("both --tls-cert and --tls-key must be provided together")
+    if not tls_cert.is_file():
+        raise ValueError(f"TLS certificate file not found: {tls_cert}")
+    if not tls_key.is_file():
+        raise ValueError(f"TLS private key file not found: {tls_key}")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
+    return ctx
+
+
 class _GatewayHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], gadget_hub: GadgetHub) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        gadget_hub: GadgetHub,
+        *,
+        tls_context: ssl.SSLContext | None = None,
+    ) -> None:
         self.gadget_hub = gadget_hub
+        self.tls_context = tls_context
         super().__init__(server_address, handler_cls)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        if self.tls_context is not None:
+            prev_timeout = request.gettimeout()
+            try:
+                request.settimeout(5.0)
+                tls_sock = self.tls_context.wrap_socket(request, server_side=True)
+                tls_sock.settimeout(prev_timeout)
+            except (ssl.SSLError, OSError):
+                self.shutdown_request(request)
+                return
+            super().process_request_thread(tls_sock, client_address)
+            return
+        super().process_request_thread(request, client_address)
 
     def server_close(self) -> None:
         self.gadget_hub.close_all()
@@ -264,6 +303,8 @@ def create_server(
     executor_name: str = "mock",
     allow_unauthenticated_mock_demo: bool = False,
     gadget_hub: GadgetHub | None = None,
+    tls_cert: Path | None = None,
+    tls_key: Path | None = None,
 ) -> ThreadingHTTPServer:
     validate_gateway_security(
         executor_name=executor_name,
@@ -272,6 +313,7 @@ def create_server(
         allow_inline_demo_confirm=orchestrator.config.policy.allow_inline_demo_confirm,
         allow_unauthenticated_mock_demo=allow_unauthenticated_mock_demo,
     )
+    tls_context = build_tls_context(tls_cert, tls_key)
     hub = gadget_hub or GadgetHub(orchestrator, urgent_push_agents=_urgent_agents_from_env())
 
     class Handler(BaseHTTPRequestHandler):
@@ -594,7 +636,7 @@ def create_server(
 
             _send_json(self, 404, {"ok": False, "error": "not_found"})
 
-    return _GatewayHTTPServer((host, port), Handler, hub)
+    return _GatewayHTTPServer((host, port), Handler, hub, tls_context=tls_context)
 
 
 def build_orchestrator_from_env(
@@ -649,7 +691,12 @@ def main() -> None:
         default=_env_flag("HOMEVOICE_ALLOW_UNAUTHENTICATED_MOCK_DEMO"),
         help="Allow non-loopback bind without HOMEVOICE_API_TOKEN (mock executor only)",
     )
+    parser.add_argument("--tls-cert", default=os.getenv("HOMEVOICE_TLS_CERT", ""), help="PEM certificate path for HTTPS/WSS")
+    parser.add_argument("--tls-key", default=os.getenv("HOMEVOICE_TLS_KEY", ""), help="PEM private key path for HTTPS/WSS")
     args = parser.parse_args()
+
+    tls_cert = Path(args.tls_cert) if str(args.tls_cert).strip() else None
+    tls_key = Path(args.tls_key) if str(args.tls_key).strip() else None
 
     orchestrator, exec_mode = build_orchestrator_from_env(
         args.config,
@@ -664,8 +711,14 @@ def main() -> None:
         api_token=api_token,
         executor_name=exec_mode,
         allow_unauthenticated_mock_demo=args.allow_unauthenticated_mock_demo,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
     )
-    print(f"HomeVoice Jarvis Gateway listening on http://{args.host}:{args.port} (brain={orchestrator.brain.name}, executor={exec_mode})")
+    scheme = "https" if tls_cert and tls_key else "http"
+    print(
+        f"HomeVoice Jarvis Gateway listening on {scheme}://{args.host}:{args.port} "
+        f"(brain={orchestrator.brain.name}, executor={exec_mode})"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
