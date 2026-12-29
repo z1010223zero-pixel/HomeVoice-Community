@@ -1,0 +1,13 @@
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/homevoice/
+!/homevoice/*.py
+!/examples/
+!/examples/*.json
+!/docs/
+!/docs/*.md
+!/tests/
+!/tests/test_*.py
+!/tests/__init__.py

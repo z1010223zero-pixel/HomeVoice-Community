@@ -1,0 +1,10 @@
+{
+  "devices": {
+    "demo.lantern": ["灯", "客厅灯", "客厅主灯"],
+    "demo.north": ["北屋台灯", "台灯"],
+    "demo.south": ["南屋台灯", "台灯"],
+    "demo.cooler": ["书房空调"]
+  },
+  "allow": ["demo.lantern", "demo.north", "demo.south"],
+  "mock_chat": true
+}

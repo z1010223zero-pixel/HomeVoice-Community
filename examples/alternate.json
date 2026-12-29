@@ -1,0 +1,4 @@
+{
+  "devices": {"demo.hall": ["走廊灯"]},
+  "allow": ["demo.hall"]
+}
