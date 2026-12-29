@@ -56,14 +56,14 @@ flowchart TB
 
 ## 3. 分层职责与仓库目录映射
 
-| 层级 | 当前已存在文件 | 规划中目录/模块 | 说明 |
+| 层级 | 当前已存在文件 | 后续待办/实测 | 说明 |
 |---|---|---|---|
-| **物理终端层** | — | `clients/android-gadget/`（M2）、`clients/linux-gadget/`（M1）、`bridges/xiaoai/`（M3） | 通用 APK（目标兼容 Android 8.0+ / API 26+，支持**零服务器直连实时语音 API**与 **Hub 网关**双模式）、Linux 参考端、可选免刷机小爱桥接（独立验收，默认关闭，标注 `~2–3s` 轮询延迟） |
-| **协议与 Hub 层** | `homevoice/gateway_server.py`（HTTP 网关与 Web 演示控制台）、`homevoice/mcp_bridge.py`（MCP stdio） | `homevoice/gadget_hub/`（M1/M3，实现 WebSocket、Proactive Push、`xiaozhi` 与 `open-xiaoai` 适配） | 详见 [`GADGET_PROTOCOL.md`](GADGET_PROTOCOL.md) |
-| **编排与前置守卫** | `homevoice/jarvis.py`、`homevoice/parser.py`、`homevoice/config.py`（注：`router.py` 为旧版待清理） | P0-1 / P0-4 整改后补齐全局前置守卫与 `turn_id` 幂等去重 | 目标顺序：统一鉴权 → 幂等去重 → 全局否定/疑问前置守卫 → 本地快路径 → 慢通路大脑/Agent |
-| **语音与 Agent 插件** | `homevoice/brains/base.py`、`mock_brain.py`、`openai_compat.py`、`registry.py`、`doubao_realtime.py`（骨架）、`gemini_live.py`（骨架） | 升级真并发全双工与打断（M1）；新增 Coze/Dify/外部 Agent Webhook 与 `/v1/chat/completions`（M3） | 所有大脑仅可见受限工具 Schema，永远拿不到 `HA_TOKEN` 或宿主机 Shell |
-| **零信任安全与审计** | `homevoice/security.py` | P0-2 新增 `homevoice/alerts.py`（Webhook/Telegram），后续联动带屏 Gadget `ui_card` 确认 | 四级权限 `TIER_0/1/2/X`、硬禁门锁与关键插座、SHA-256 哈希链审计 |
-| **物理执行器** | `homevoice/executors.py` | P0-3 严格拆分 `dispatched` 与 `verification` | 默认 `MockHomeExecutor`；真实 HA 须在轨道 S P0 清零后开启 |
+| **物理终端层** | `clients/linux-gadget/`、`clients/android-gadget/`、`bridges/xiaoai/` | `open-xiaoai` 实机流式适配；APK 编译与真机长测 | Linux 端已通过 WS 互通测试；旧安卓端支持零服务器直连与 Hub 双模式（API 26+）；免刷机小爱默认关闭、独立验收（标注 `~2–3s` 轮询延迟） |
+| **协议与 Hub 层** | `homevoice/gadget_hub/`（`ws_transport.py`、`protocol.py`、`hub.py`、`xiaozhi_adapter.py`）、`homevoice/openai_endpoint.py`、`homevoice/gateway_server.py`、`homevoice/mcp_bridge.py` | 真实 ESP32 / 外部 Agent 联调 | 统一 Bearer 鉴权覆盖 `/v1/gadget/ws`、`/v1/xiaozhi/ws`、`/v1/chat/completions`、`/v1/models`、`/v1/gadgets`、`/v1/devices/*/push|dnd` |
+| **编排与前置守卫** | `homevoice/jarvis.py`、`homevoice/parser.py`、`homevoice/config.py`、`homevoice/env_loader.py`（注：`router.py` 供 CLI 使用） | — | 执行顺序：统一鉴权 → `session_id`/`turn_id` 幂等去重 → 全局前置守卫 → 本地快路径 → 慢通路大脑/Agent |
+| **语音与 Agent 插件** | `homevoice/brains/base.py`、`mock_brain.py`、`openai_compat.py`、`registry.py`、`doubao_realtime.py`、`gemini_live.py` | 真实 API 凭证实网延迟打点；Coze / Dify 回调示例 | `doubao_realtime.py` / `gemini_live.py` 已实现真并发双工与打断；Gemini 默认隔离家庭工具 |
+| **零信任安全与审计** | `homevoice/security.py`、`homevoice/alerts.py`、`tools/check_privacy.py` | 真实 Webhook/Telegram 实网验收 | 四级权限 `TIER_0/1/2/X`、硬禁门锁与关键插座、SHA-256 哈希链审计、全仓隐私扫描与 CI |
+| **物理执行器与发现工具** | `homevoice/executors.py`、`tools/ha_discover.py` | 真实 HA 实例联调验收 | `dispatched`/`verification`/`ok` 已拆分（红外 `unverifiable`）；`ha_discover.py` 仅调用 HTTPS 只读 `/api/states` |
 
 ---
 

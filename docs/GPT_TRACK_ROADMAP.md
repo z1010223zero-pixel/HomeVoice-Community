@@ -52,41 +52,21 @@
 ## 4. 分阶段推进路线（Stage 1 → Stage 4）
 
 ### Stage 1：P0-3 HA 严格回读校验 + 134 条中文路由基准（✅ 已合入 `main`）
-- **已交付**：`homevoice/executors.py`（拆出 `dispatched` / `verification` / `ok`，红外显式 `unverifiable`）、`tests/test_executors.py`（12 项单测）、`tests/fixtures/cn_voice_benchmark.json`（134 条用例）、`tools/eval_benchmark.py`。
-- **已知对齐备注**（后续可按需另开小 PR 微调）：`tools/eval_benchmark.py` 中 `repeat` 组当前断言 `second == first`，而网关幂等回放会附带 `"replayed": True`，后续可改为忽略 `replayed` 标志后比对语义字段。
+- **已交付**：`homevoice/executors.py`（拆出 `dispatched` / `verification` / `ok`，红外显式 `unverifiable`）、`tests/test_executors.py`（12 项单测）、`tests/fixtures/cn_voice_benchmark.json`（134 条用例）、`tools/eval_benchmark.py`（含 `0cbff0b` 回放注解对齐修复，`repeat=8/8`，总分 **`132/134`**）。
 
-### Stage 2（立即执行）：M1 — `clients/linux-gadget/` 参考终端与 SLO 打点
-- **目标**：严格按 [`GADGET_PROTOCOL.md`](GADGET_PROTOCOL.md) v0.1 实现最小 Linux/PC 参考 Gadget 客户端，用于在无真机/无麦克风环境下端到端验证双工协议、主动推送、交互卡片与量化延迟。
-- **关键交付**：
-  1. WebSocket 双通道客户端（JSON 文本控制帧 + `0x01` / `0x02` Binary 音频帧）、`Bearer` 鉴权、心跳与指数退避重连。
-  2. 首帧 `hello`（`device_type: "linux_daemon"`、完整 `capabilities` 清单）与状态机（`idle` / `listening` / `thinking` / `speaking` / `alert`）。
-  3. **`--mock-audio` 离线回环模式**（无声卡/麦克风也可在 CI 和本地验证）：模拟 `wake_detected` → 发送合成音频帧 → 接收下行音频/`avatar_state` → 触发 `barge_in` 并核对 `tts_stop` 清空队列。
-  4. 支持接收 `proactive_push`（含免打扰 `respect_dnd` 与优先级处理）与 `ui_card` / 回传 `ui_action`（严格布尔 `approve`）。
-  5. 内置 **SLO 延迟打点输出**：记录唤醒响应、首声延迟、打断停播耗时，对照 [`PRODUCT_SPEC.md`](PRODUCT_SPEC.md) 第 4.1 节 8 项验收目标（未达标或模拟数据须如实标注）。
-  6. 配套纯标准库 `unittest` 测试（含模拟 WS/协议编解码单测）与 `clients/linux-gadget/README.md` 启动说明。
-- **依赖约束**：核心运行仅使用 Python 标准库（可选实时 WS 依赖 `websockets` 须在 README 明确标注按需安装，不提交模型权重）。
+### Stage 2：M1 — `clients/linux-gadget/` 参考终端与 SLO 打点（✅ 已合入 `main`，`24086a0`）
+- **已交付**：PCM16 双工协议客户端、打断队列清空与模拟时延打点、卡片确认与 DND 抑制逻辑、离线单测（7 项通过/可选 `websockets` 跳过），并已与服务端 `/v1/gadget/ws` 完成真 TCP WS 端到端互通。
 
-### Stage 3（紧接执行）：M2 — `clients/android-gadget/` 原生旧安卓 Kiosk 硬件端
-- **目标**：打造零新增硬件的常驻免手桌面硬件端（**非手持聊天 App**），覆盖老旧存量安卓机型与现代安卓机型。
-- **关键交付**：
-  1. 原生 **Kotlin + Gradle** 工程，`minSdk = 26`（兼容 Android 8.0+ / 4GB RAM 级别老旧存量机型），`targetSdk` 覆盖现代 Android 14+。仓库内**零私人机型硬编码**。
-  2. **双连接模式一键切换**：
-     - **Standalone 零服务器直连模式**：装完 APK → 选择实时语音服务商并填入 API 凭据 → 授权麦克风 → 开聊（**无需 Git / Docker / Python 或自建服务器**；严禁改为跳转第三方消费 App）。
-     - **Hub 网关模式**：连接 HomeVoice 网关 WebSocket（遵循 [`GADGET_PROTOCOL.md`](GADGET_PROTOCOL.md) v0.1，`device_type: "android_kiosk"`），解锁外部 Agent 主动推送、多终端协同与 HA 屏幕确认。
-  3. **常驻保活与音频底层**：低亮度全屏 Kiosk 前台常驻、声明 `FOREGROUND_SERVICE_MICROPHONE`、开机自启选项、硬件/系统 AEC（`VOICE_COMMUNICATION`）、以及可插拔的离线唤醒词接口（**不在 Git 仓库中提交模型权重或闭源 `.so`**）。
-  4. **界面、安全确认与防鼓包守护**：拟人待机状态屏（`idle` / `listening` / `thinking` / `speaking` / `alert`）、`ui_card` 交互卡片（含 Tier-2 确认 + 严格布尔回传）、电量与电池温度实时监控及高温/满电防鼓包告警。
-  5. **资源预算与降级开关**：提供低功耗/低内存开关（可独立关闭动效、按需视觉抽帧与高算力唤醒档位），保证内存/功耗/发热/稳定性永远优先于功能数量。
-  6. **兼容性诊断导出**：内置脱敏诊断面板，输出对齐 [`DEVICE_COMPATIBILITY_MATRIX.md`](DEVICE_COMPATIBILITY_MATRIX.md) 8 项采集维度的汇总摘要（不含序列号、Token、IP 或个人路径）。
-- **验证要求**：编写纯 JVM Kotlin 单元测试（状态机、协议序列化、资源降级与告警阈值逻辑）；若当前环境无 Android SDK / Gradle 缓存，在 PR 中如实标注 `未完成 APK 编译验证` 与 `待真机验证`。
+### Stage 3：M2 — `clients/android-gadget/` 原生旧安卓 Kiosk 端（✅ 源码已合入 `main`，`8a225da`，待 APK 编译与真机）
+- **已交付**：`minSdk=26` Kotlin/Gradle 工程、Standalone 直连与 Hub 双模式、前台服务与 AEC、可插拔唤醒接口、防鼓包告警、资源预算降级开关与脱敏诊断快照。
 
-### Stage 4（后续执行）：M3 / M4 — 旧小爱独立桥接 & HA 官方只读发现工具
-- **`bridges/xiaoai/`（独立扩展、独立验收，绝不拖慢旧安卓主线）**：
-  - 独立子目录 + 可选 Docker Compose profile，默认关闭，小米账号/Cookie 仅允许通过 `.env` 注入。
-  - 在 `bridges/xiaoai/README.md` 如实披露两项限制：云端轮询通常存在 **`~2–3 秒`** 延迟（半双工），以及非官方公开接口的上游变动/风控风险。
-  - 若新增第三方依赖，须同步在汇报中注明版本、来源与许可证，提醒更新 `docs/RIGHTS.md`。
-- **`tools/ha_discover.py`（HA 设备候选别名只读发现）**：
-  - 仅调用 Home Assistant 官方只读 REST API（`/api/states`）生成白名单候选别名 JSON 草案（供人工审核后启用，默认不自动放开写入）。
-  - **严禁**使用 `docker exec` 或直读 HA 内部 `.storage` 文件；严禁在输出中打印 `HA_TOKEN`。
+### Stage 4：M3 / M4 — 旧小爱独立桥接 & HA 官方只读发现工具（✅ 已合入 `main`，`ea38a97`，待实机/HA）
+- **已交付**：`bridges/xiaoai/`（独立 Compose profile，默认关闭，锁定 `miservice==3.0.1` SHA-256，披露 `~2–3s` 延迟与上游风控风险）、`tools/ha_discover.py`（仅调用官方 HTTPS `GET /api/states`，不跟随重定向，生成零授权候选草案）与 8 项专项单测。
+
+### Stage 5（下一阶段可选推进方向）
+1. **Android 工程编译与 CI 护航**：补齐 Gradle Wrapper 或文档化本地 SDK 构建步骤，跑通 `ProtocolTest.kt` JVM 单测与 debug APK 编译验证（真机指标回填 [`DEVICE_COMPATIBILITY_MATRIX.md`](DEVICE_COMPATIBILITY_MATRIX.md)）。
+2. **`clients/linux-gadget/` 实机音频可选后端**：在不破坏零依赖离线模式前提下，增加真实声卡/麦克风与真实 WS 联调说明。
+3. **外部 Agent 回调与 `open-xiaoai` 实验说明**：补充 Coze / Dify / 工作流调用 `POST /v1/devices/<id>/push` 的最小示例与可选 `open-xiaoai` 流式适配设计。
 
 ---
 

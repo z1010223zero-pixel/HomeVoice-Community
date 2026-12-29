@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 
 > [!WARNING]
-> **当前状态（`v0.2.0` Pre-P0 基线）**：网关核心、零信任策略原型、Web 演示控制台、MCP 桥接及豆包实时/Gemini Live 协议编解码骨架已可零依赖本地运行，但独立审计发现了 P0 级安全与回读缺陷（详见 [`BACKLOG_AND_ROADMAP.md`](docs/BACKLOG_AND_ROADMAP.md) 轨道 S）。**在全部 P0 清零前，请仅使用默认 `mock` 模拟器体验，严禁接入真实 Home Assistant 生产设备。** P0 仅阻断真实 HA 接入，不阻断纯 Gadget 协议与端侧原型开发。
+> **当前状态（轨道 S P0 代码已闭环 · 待真实硬件与实网联调）**：`P0-1` ~ `P0-5` 的代码修复与离线回归单测、`Gadget Hub` WebSocket 双通道、OpenAI 兼容入口、`/v1/xiaozhi/ws` 桥接、`clients/linux-gadget/`、`clients/android-gadget/` 源码工程、`bridges/xiaoai/` 与 `tools/ha_discover.py` 均已合入 `main`；但尚未完成**真实家庭 Home Assistant、真实云端实时语音、旧安卓真机 APK 编译与 7×24 长测、以及真实小爱音箱验证**。接入真实 HA 前，请务必配置 `HOMEVOICE_API_TOKEN`、关闭 `allow_inline_demo_confirm` 并配置 Webhook / Telegram 告警通道。
 
 ## English Summary
 
@@ -91,17 +91,17 @@ python -X utf8 -m homevoice
 
 | 模块 | 状态 | 说明 |
 |---|---|---|
-| MIT 许可证、新定位规格书、RFC 协议草案、双轨路线图 | ✅ 文档已定稿 | 见下方文档导航 |
-| `Gadget Wire Protocol` v0.1（WebSocket + 主动推送） | 🟡 RFC 草案 | 未实现，见 M1 |
-| `DoubaoRealtimeBrain` / `GeminiLiveBrain` | 🟡 协议骨架 | 编解码与隔离载荷已单测，待真并发全双工与打断（M1） |
-| Linux / PC 参考 Gadget 守护进程 | ⏳ 规划（M1） | 用于无硬件最快验证实时全双工与延迟 |
-| 原生旧安卓 Kiosk 硬件端（Kotlin） | ⏳ 规划（M2） | Android 8.0+ / API 26+ 存量旧机与现代机型，常驻唤醒/AEC/卡片/防鼓包 |
-| 旧小爱接入（`open-xiaoai` / 可选免刷机桥接） | ⏳ 规划（M3） | 主力推荐流式低延迟方案，免刷机桥接如实标注 ~2–3s 延迟 |
-| `xiaozhi` 兼容适配与外部 Agent 异步桥接 | ⏳ 规划（M3） | 复用现成 ESP32 硬件，接入 Coze / Dify / OpenAI 兼容 / MCP / 主动推送 |
-| 零信任分级策略、限流、二次确认、SHA-256 审计链 | 🟡 基础实现 | 轨道 S P0-2 待补齐统一鉴权、生产隔离与真实告警通道 |
-| 本地快路径解析 & `MockJarvisBrain` | 🟡 基础实现 | 轨道 S P0-1 待把否定/疑问前置守卫扩展到全部控制意图并移除跨房间回退 |
-| `MockHomeExecutor` / `HomeAssistantExecutor` | 🟡 基础实现 | 轨道 S P0-3 待拆分「已送达」与「回读已确认」 |
-| Web 控制台 / MCP stdio 桥接 / Docker 配置 | ✅ 基础实现 | 轨道 S P0-5 待补充 `.env` 一致加载、CI 与容器实测 |
+| 定位规格书、RFC 协议草案、设备矩阵、双轨与 GPT 路线图 | ✅ 已定稿 | 见下方文档导航 |
+| 轨道 S：`P0-1` ~ `P0-5`（守卫、统一鉴权、严格回读、幂等、CI/隐私扫描） | ✅ 代码已闭环 | 离线单测与盲审均 `PASS`；**待真实 HA 实例联调** |
+| `homevoice/gadget_hub/`（RFC 6455 WS 双通道 + Proactive Push + DND） | ✅ 已实现 | 含 `urgent_sources`、顶层 `confirm_id`、有界 LRU 与预 `hello` 超时关连 |
+| `DoubaoRealtimeBrain` / `GeminiLiveBrain` 真并发全双工适配 | ✅ 已实现 | 并发收发、`barge_in` 与工具隔离已单测；**待真实凭证实网验证** |
+| `clients/linux-gadget/` 参考守护进程 | ✅ 已实现 | 离线测试通过，已与 `/v1/gadget/ws` 完成真 TCP WS 端到端互通 |
+| `clients/android-gadget/` 原生旧安卓 Kiosk 端（Kotlin, API 26+） | 🟡 源码已合入 | 双模式、AEC、防鼓包与脱敏诊断已写就；**待 APK 编译与真机长测** |
+| `POST /v1/chat/completions`、`GET /v1/models`（OpenAI 兼容） | ✅ 已实现 | JSON + SSE 流式、Bearer 鉴权、幂等 `409` |
+| `GET /v1/xiaozhi/ws`（`xiaozhi` WebSocket MCP 桥接） | ✅ 已实现 | 共享零信任策略与硬禁规则；**待真实 ESP32 硬件验证** |
+| `bridges/xiaoai/`（可选免刷机小爱云端轮询桥接） | 🟡 代码已合入 | 默认关闭、独立 Compose profile（~2–3s 延迟）；**待真实音箱验证** |
+| `tools/ha_discover.py` & 134 条中文文本路由基准 | ✅ 已实现 | 基准 **`132/134` 通过**（高频口令 `66/66`，否定/疑问/重复写入均为 `0`） |
+| `open-xiaoai` 刷机流式适配 & M4 视觉/多房间协同 | ⏳ 待推进 | 后续里程碑 |
 
 ---
 

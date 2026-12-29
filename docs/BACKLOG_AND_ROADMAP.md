@@ -8,17 +8,21 @@
 
 ---
 
-## 0. 当前基线快照（`v0.2.0`）
+## 0. 当前基线快照（最新 `main` · 全部 Wave 1–3 与 GPT Stage 1–4 已合入）
 
-- 现有 **31 项基础单元测试全部通过**（`python3 -X utf8 -m unittest discover -s tests -v`）。
-- 仓库采用 MIT 许可证（[`LICENSE`](../LICENSE)），已完成「开源版 Muse Gadget」定位收敛、RFC 协议草案与文档对齐。
-- **审计结论**：`cbd48b7` 基线存在 **5 类 P0 安全/工程阻断项**（含否定句/跨房间误控、鉴权不一致、HA 回读假成功、主链路缺幂等去重、缺 CI 与全仓隐私扫描）。**在轨道 S 全部 P0 闭环前，严禁接入真实 Home Assistant 设备。**
+- **全仓验证全部通过（零警告、零隐私命中）**：
+  - `python3 -X utf8 tools/check_privacy.py` → **`PASSED: 0 findings.`**
+  - `python3 -W error::ResourceWarning -X utf8 -m unittest discover -s tests -v` → **`67/67 OK`**
+  - `python3 -X utf8 -m unittest discover -s clients/linux-gadget -v` → **`6 passed, 1 skipped`（可选 `websockets`）**
+  - `python3 -X utf8 -m unittest discover -s bridges/xiaoai -v` → **`8/8 OK`**
+  - `python3 -X utf8 tools/eval_benchmark.py` → **`132/134` 通过**（`power=28/28`、`temperature=12/12`、`brightness=10/10`、`kelvin=8/8`、`ir=8/8`、`correction=8/8`、`negative=24/24`、`repeat=8/8`；高频中文口令 **`66/66 = 100.00%`**；否定句误执行 / 疑问句写入 / 未配置房间写入 / 重复执行均为 **`0`**；仅 `question-110` 只读查询与 `unknown-122` 示例已有 `书房` 两项约定差异，均 `0` 写入）。
+- **诚实边界**：上述为**离线模拟与单元/本地 TCP 互通验证**；**真实家庭 HA、真实云端实时语音 API、旧安卓真机 APK 编译与长测、真实小爱音箱与 ESP32 硬件仍待实测验收**。
 
 ---
 
-## 1. 轨道 S（P0 — 接入真实 Home Assistant 前必须清零）
+## 1. 轨道 S（P0 — 代码与离线回归 ✅ 已全部闭环，待真实 HA 联调）
 
-> **执行建议**：（1）优先落地 **P0-5**（CI + 全仓隐私扫描 + `.env` 一致加载），为后续所有 PR 护航；（2）P0-4 合入后及时清理重复的旧版 `homevoice/router.py`。
+> **执行说明**：以下 5 项 P0 均已合入 `main` 并通过离线单测与独立盲审 `PASS`。接真实家庭 HA 时，仍须配置 `HOMEVOICE_API_TOKEN`、将 `allow_inline_demo_confirm` 设为 `false`，并配置 Webhook/Telegram 告警通道。旧版 `homevoice/router.py` 仍供 CLI `python -m homevoice` 使用，后续可按需另行迁移。
 
 ### P0-1：全局否定/疑问前置守卫 & 零跨房间误控
 - **来源**：`cbd48b7` 独立只读审计（严重误操作风险）。
@@ -84,12 +88,12 @@
 
 > **载体独立验收原则**：Linux 参考端（M1）、旧安卓 Kiosk（M2）、旧小爱音箱与 `xiaozhi` 适配（M3）**各自独立验收、互不阻断**；旧小爱云端或刷机适配进度绝不拖慢旧安卓主线。
 
-| 里程碑 | 核心目标 | 关键交付与验收标准 |
-|---|---|---|
-| **M1：协议落地 + 真全双工 + Linux 参考端** | 打通底层双工音频流与主动推送协议 | 1. 实现 [`GADGET_PROTOCOL.md`](GADGET_PROTOCOL.md) `v0.1` 的 `homevoice/gadget_hub/` WebSocket 端点与 Proactive Push API<br>2. 将 `DoubaoRealtimeBrain` / `GeminiLiveBrain` 升级为真异步并发收发与 `barge_in` / `tts_stop` 打断闭环（并补充 OpenAI Realtime 适配）<br>3. 交付 `clients/linux-gadget/` 最小参考守护进程，在无真机情况下实测端到端延迟、打断与主动播报 |
-| **M2：原生旧安卓 Kiosk 硬件端** | 把闲置旧手机改造成常驻免手硬件终端 | 1. `clients/android-gadget/` 原生 Kotlin 客户端，目标兼容 **Android 8.0+ / API 26+、4GB RAM 老旧存量安卓机型** 及现代安卓机型（零私人机型硬编码）<br>2. 支持 **Standalone 零服务器直连实时语音模式**（安装 APK → 选服务商填凭据 → 授权即开聊，无需 Git/Docker/Python）与 **Hub 网关模式** 一键切换<br>3. 遵守老旧机型资源预算红线（内存、空闲 CPU、温度与 7×24 稳定性优先于功能数量），并按 [`DEVICE_COMPATIBILITY_MATRIX.md`](DEVICE_COMPATIBILITY_MATRIX.md) 回填真机实测<br>4. 硬件 AEC（`VOICE_COMMUNICATION`）全双工对讲 + 离线自定义唤醒词 + 拟人待机屏 + `ui_card` 交互卡片（含 Tier-2 二次确认）+ 防鼓包告警 |
-| **M3：旧小爱复活 + `xiaozhi` 兼容 + 外部真 Agent 桥接** | 补齐远场音箱、复用现成硬件、接通外部 Agent | 1. 对接 `open-xiaoai` 流式低延迟协议（支持刷机/注入的 Linux 底座旧小爱），并保留可选免刷机 `bridges/xiaoai/`（独立 Compose profile，如实标注 `~2–3s` 轮询延迟与上游风险）<br>2. 新增 `xiaozhi` WebSocket / Opus / Device-MCP 兼容适配，直接纳管现成 ESP32 硬件<br>3. 新增外部真 Agent 桥接：`POST /v1/chat/completions`、Coze / Dify / MCP / 异步 Webhook 回调触发 Proactive Push |
-| **M4：视觉多模态 + 多房间协同 + 公开发布 `v1.0`** | 完整体体验打磨与开源发布 | 1. 按需触发的摄像头单帧视觉抽帧（`vision_frame`，严禁静默持续推流）<br>2. 多终端协同（客厅旧小爱 + 书桌旧手机共享同一 Agent 与就近响应仲裁）<br>3. 可选红外 / BLE 扩展与 HA 官方只读 API 设备别名发现工具（严禁 `docker exec` 直读内部 `.storage`）<br>4. 录制真实演示视频/GIF、全仓泄密复审与 `v1.0` Release |
+| 里程碑 | 状态 | 核心目标 | 关键交付与待办 |
+|---|---|---|---|
+| **M1：协议落地 + 真全双工 + Linux 参考端** | ✅ 离线已闭环（待实网语音） | 打通底层双工音频流与主动推送协议 | `homevoice/gadget_hub/`（RFC 6455 WS + Proactive Push + DND）、`DoubaoRealtimeBrain` / `GeminiLiveBrain` 真并发双工与打断、`clients/linux-gadget/` 参考端与真 TCP WS 端到端互通均已合入；**待接真实 API 凭证实测延迟** |
+| **M2：原生旧安卓 Kiosk 硬件端** | 🟡 源码已合入（待编译与真机） | 把闲置旧手机改造成常驻免手硬件终端 | `clients/android-gadget/` 原生 Kotlin 工程（`minSdk=26`、Standalone 直连 + Hub 双模式、AEC、防鼓包、降级开关与脱敏诊断）已合入；**待 APK 编译、侧载并在 [`DEVICE_COMPATIBILITY_MATRIX.md`](DEVICE_COMPATIBILITY_MATRIX.md) 回填真机数据** |
+| **M3：旧小爱复活 + `xiaozhi` 兼容 + 外部真 Agent 桥接** | 🟡 协议与云桥已合入（待实机） | 补齐远场音箱、复用现成硬件、接通外部 Agent | `POST /v1/chat/completions` & `GET /v1/models`、`GET /v1/xiaozhi/ws` MCP 桥接、`bridges/xiaoai/`（可选免刷机，默认关闭）与 `tools/ha_discover.py` 已合入；**待 `open-xiaoai` 实机流式适配、真实 ESP32 与小爱音箱验证** |
+| **M4：视觉多模态 + 多房间协同 + 公开发布 `v1.0`** | ⏳ 待推进 | 完整体体验打磨与开源发布 | 1. 按需触发的摄像头单帧视觉抽帧（`vision_frame`，严禁静默持续推流）<br>2. 多终端协同（客厅旧小爱 + 书桌旧手机共享同一 Agent 与就近响应仲裁）<br>3. 可选红外 / BLE 扩展与真实演示视频/GIF、`v1.0` Release |
 
 ### 语音体验专项量化验收目标（待实测基线）
 
@@ -112,12 +116,14 @@ M1/M2 与自动化评测基准均对齐 [`PRODUCT_SPEC.md`](PRODUCT_SPEC.md) 第
 
 双方严格按**波次（Wave）+ 独占文件集**并行推进，避免交叉改同一文件造成冲突：
 
-| 波次 | 负责方 | 分配任务 | 独占文件范围 | 验收与交付 |
+| 波次 | 负责方 | 分配任务 | 独占文件范围 | 状态 |
 |---|---|---|---|---|
-| **Wave 1**（当前启动） | **Antigravity** | 轨道 S `P0-5`（全仓隐私扫描 + CI + `.env` 统一加载）+ `P0-1 / P0-2 / P0-4` | `tools/check_privacy.py`、`.github/workflows/ci.yml`、`Dockerfile`、`docker-compose.yml`、`homevoice/jarvis.py`、`homevoice/parser.py`、`homevoice/security.py`、`homevoice/alerts.py`、`homevoice/brains/mock_brain.py`、`homevoice/gateway_server.py` 及对应既有 `tests/` | 独立分支提 PR；通过 `unittest`、隐私扫描与盲审 |
-| **Wave 1**（当前启动） | **GPT** | 轨道 S `P0-3`（HA 执行器严格回读校验）+ **中文语音安全与路由评测基准** | `homevoice/executors.py`、`tests/test_executors.py`、`tests/fixtures/cn_voice_benchmark.json`（≥100 条标注用例）、`tools/eval_benchmark.py` | 独立分支提 PR；`dispatched`/`verification`/`ok` 拆分 + 评测脚本输出准确率、否定误执行与重复执行统计 |
-| **Wave 2**（Wave 1 后） | **Antigravity** | M1 网关协议核心（WebSocket 双通道 + Proactive Push）+ 真并发全双工实时大脑 | `homevoice/gadget_hub/`、`homevoice/brains/doubao_realtime.py`、`homevoice/brains/gemini_live.py`、对应 `tests/` | 严格遵循 `GADGET_PROTOCOL.md` v0.1，实测并发收发与打断 |
-| **Wave 2**（Wave 1 后） | **GPT** | `clients/linux-gadget/` 参考守护进程（含延迟打点，测 8 项 SLO）+ `clients/android-gadget/` 原生 Kotlin Kiosk 骨架（Standalone 直连 + Hub 双模式、API 26+ 兼容、资源预算与温控） | `clients/linux-gadget/`、`clients/android-gadget/` | 对接 `GADGET_PROTOCOL.md` v0.1，按 [`DEVICE_COMPATIBILITY_MATRIX.md`](DEVICE_COMPATIBILITY_MATRIX.md) 预留测试入口 |
+| **Wave 1** | **Antigravity** | 轨道 S `P0-5` + `P0-1 / P0-2 / P0-4` | `tools/check_privacy.py`、`.github/workflows/ci.yml`、`Dockerfile`、`docker-compose.yml`、`homevoice/jarvis.py`、`parser.py`、`security.py`、`alerts.py`、`env_loader.py`、`brains/mock_brain.py`、`gateway_server.py` 及对应既有 `tests/` | ✅ 已合入 `main`（盲审 `PASS`） |
+| **Wave 1** | **GPT** | 轨道 S `P0-3` + 134 条中文路由基准 + `repeat` 回放对齐 | `homevoice/executors.py`、`tests/test_executors.py`、`tests/fixtures/cn_voice_benchmark.json`、`tools/eval_benchmark.py` | ✅ 已合入 `main` |
+| **Wave 2** | **Antigravity** | M1 `gadget_hub` WS 双通道 + Proactive Push + 真并发实时双工 | `homevoice/gadget_hub/`、`homevoice/brains/doubao_realtime.py`、`homevoice/brains/gemini_live.py`、对应 `tests/` | ✅ 已合入 `main`（盲审 `PASS`） |
+| **Wave 2** | **GPT** | Stage 2 `clients/linux-gadget/` + Stage 3 `clients/android-gadget/` | `clients/linux-gadget/`、`clients/android-gadget/` | ✅ 已合入 `main`（待 APK 编译/真机验证） |
+| **Wave 3** | **Antigravity** | M3 OpenAI `/v1/chat/completions`、`/v1/xiaozhi/ws` MCP 桥接、端云互通测试、`MockJarvisBrain` 全覆盖 | `homevoice/openai_endpoint.py`、`homevoice/gadget_hub/xiaozhi_adapter.py`、`gateway_server.py`、`brains/mock_brain.py`、`tests/test_m3_openai_and_xiaozhi.py` | ✅ 已合入 `main`（盲审 `PASS`） |
+| **Wave 3** | **GPT** | Stage 4 `bridges/xiaoai/` + `tools/ha_discover.py` | `bridges/xiaoai/`、`tools/ha_discover.py` | ✅ 已合入 `main`（待真实音箱/HA 验证） |
 
 ### 合入契约与统一 PR 验收清单
 

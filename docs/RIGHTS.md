@@ -6,8 +6,11 @@
 
 | 内容 | 来源与依赖 | 许可与分发说明 |
 |---|---|---|
-| `homevoice/*.py` | 本仓库编写：离线模拟、零信任策略与审计链、执行器、快慢双脑编排、HTTP 网关与 Web 控制台、MCP stdio 桥接 | MIT；运行时仅使用 Python 标准库 |
-| `homevoice/brains/*.py` | 本仓库编写：`VoiceBrain` 插件接口、Mock 大脑、OpenAI 兼容适配器、豆包实时二进制协议编解码骨架、Gemini Live 协议骨架 | MIT；核心仅使用标准库，实时 WebSocket 连接按需使用可选依赖 `websockets` |
+| `homevoice/*.py`、`homevoice/gadget_hub/*.py` | 本仓库编写：离线模拟、零信任策略与审计链、严格回读执行器、快慢双脑编排、HTTP 网关、RFC 6455 WS Gadget Hub、`xiaozhi` 适配、OpenAI 兼容入口、告警发送器、`.env` 加载、MCP stdio 桥接 | MIT；运行时仅使用 Python 标准库 |
+| `homevoice/brains/*.py` | 本仓库编写：`VoiceBrain` 插件接口、Mock 大脑、OpenAI 兼容适配器、豆包实时/Gemini Live 真并发全双工适配器 | MIT；核心仅使用标准库，实时 WebSocket 连接按需使用可选依赖 `websockets` |
+| `clients/linux-gadget/*`、`clients/android-gadget/*` | 本仓库编写：Linux 参考 Gadget 客户端、原生 Kotlin API 26+ 旧安卓 Kiosk 客户端源码 | MIT；无模型权重或闭源二进制 |
+| `bridges/xiaoai/*` | 本仓库编写：可选免刷机小爱半双工云桥（默认关闭，独立 Compose profile） | MIT；可选外部依赖见下表 `miservice==3.0.1` |
+| `tools/*.py`（`check_privacy.py`、`eval_benchmark.py`、`ha_discover.py`） | 本仓库编写：全仓隐私扫描、134 条中文基准评测、HA 官方只读发现工具 | MIT；仅使用标准库 |
 | `examples/*.json` | 虚构设备和房间配置，无真实网络地址或凭据 | MIT |
 | `tests/*.py`、`tests/fixtures/*.json`、`tools/*.py` | 配套单元测试、人工构造中文测试句与评测/隐私扫描工具 | MIT；零网络 |
 | `Dockerfile` / `docker-compose.yml` / `.env.example` / `pyproject.toml` | 本仓库编写，仅含安全占位配置 | MIT |
@@ -20,7 +23,7 @@
 | 规划模块 | 预期外部依赖 / 协议 | 合规与隔离约束 |
 |---|---|---|
 | `open-xiaoai` 流式旧小爱适配（M3） | 开源 `open-xiaoai` 流式音频/事件协议 | 仅做网关协议适配与配置说明，不打包第三方固件镜像或私有二进制 |
-| `bridges/xiaoai/`（可选免刷机小爱桥接，M3） | 社区开源的小米云端对话桥接库（如 MiGPT / xiaogpt 同类依赖） | 独立子目录与可选 Compose profile，明确记录依赖版本、上游许可、轮询延迟（`~2–3s`）与接口变动风险；凭据仅经 `.env` 注入 |
+| `bridges/xiaoai/requirements.txt`（可选免刷机小爱桥接） | `miservice==3.0.1`（MIT，上游 `https://github.com/Yonsm/MiService`，已锁定 SHA-256：`54d038808248fa0a5c1a1ec0140e2540605ef948283eb5e08fcdcf6724d27be`） | 独立子目录与可选 Compose profile，默认关闭，披露 `~2–3s` 轮询延迟与上游风险；凭据仅经独立 `.env` 注入 |
 | `xiaozhi` 硬件协议兼容适配（M3） | 开源 `xiaozhi` WebSocket / Opus / Device-MCP 协议规范 | 网关层协议兼容，不直接搬运或分发外部固件仓库代码 |
 | 实时全双工语音连接（M1） | `websockets` | 声明在 `pyproject.toml` `[project.optional-dependencies].realtime` 中，按需安装 |
 | 端侧音频 / 离线唤醒 / 编解码（M1/M2） | 按需外部引入 `sherpa-onnx`、`libopus`、`onnxruntime`、`numpy` 及公开开源 KWS/VAD/ASR 模型权重 | 仅提供依赖声明、下载说明与校验值，不在 Git 仓库中分发闭源二进制或模型权重 |
