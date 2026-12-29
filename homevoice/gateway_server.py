@@ -10,12 +10,14 @@ import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .alerts import build_alert_sender_from_env
 from .brains.registry import create_brain, list_supported_brains
 from .env_loader import load_dotenv_file
 from .executors import DeviceExecutor, HomeAssistantExecutor, MockHomeExecutor
+from .gadget_hub import GadgetHub
+from .gadget_hub.ws_transport import WebSocketConnection, WebSocketProtocolError, compute_accept_key, parse_upgrade_headers
 from .jarvis import JarvisOrchestrator, TurnConflictError
 from .security import JarvisConfig, load_jarvis_config
 
@@ -232,6 +234,24 @@ def validate_gateway_security(
         )
 
 
+class _GatewayHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], gadget_hub: GadgetHub) -> None:
+        self.gadget_hub = gadget_hub
+        super().__init__(server_address, handler_cls)
+
+    def server_close(self) -> None:
+        self.gadget_hub.close_all()
+        super().server_close()
+
+
+def _urgent_agents_from_env() -> frozenset[str]:
+    raw = os.getenv("HOMEVOICE_URGENT_PUSH_AGENTS", "")
+    return frozenset(item.strip() for item in raw.split(",") if item.strip())
+
+
 def create_server(
     orchestrator: JarvisOrchestrator,
     *,
@@ -240,6 +260,7 @@ def create_server(
     api_token: str = "",
     executor_name: str = "mock",
     allow_unauthenticated_mock_demo: bool = False,
+    gadget_hub: GadgetHub | None = None,
 ) -> ThreadingHTTPServer:
     validate_gateway_security(
         executor_name=executor_name,
@@ -248,6 +269,7 @@ def create_server(
         allow_inline_demo_confirm=orchestrator.config.policy.allow_inline_demo_confirm,
         allow_unauthenticated_mock_demo=allow_unauthenticated_mock_demo,
     )
+    hub = gadget_hub or GadgetHub(orchestrator, urgent_push_agents=_urgent_agents_from_env())
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -281,6 +303,39 @@ def create_server(
                     "brains_available": [b["provider"] for b in list_supported_brains()],
                 })
                 return
+            if parsed.path == "/v1/gadget/ws":
+                if not self._authorized():
+                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
+                try:
+                    sec_key = parse_upgrade_headers(self.headers)
+                except WebSocketProtocolError as exc:
+                    _send_json(self, 400, {"ok": False, "error": str(exc)})
+                    return
+                accept_key = compute_accept_key(sec_key)
+                self.protocol_version = "HTTP/1.1"
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept_key)
+                self.end_headers()
+                self.wfile.flush()
+                ws_conn = WebSocketConnection(
+                    self.connection,
+                    rfile=self.rfile,
+                    require_masked=True,
+                    mask_outgoing=False,
+                )
+                hub.handle_connection(ws_conn)
+                self.close_connection = True
+                return
+            if parsed.path == "/v1/gadgets":
+                if not self._authorized():
+                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
+                devices = hub.list_devices()
+                _send_json(self, 200, {"ok": True, "count": len(devices), "devices": devices})
+                return
             if parsed.path == "/v1/audit/recent":
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
@@ -304,7 +359,14 @@ def create_server(
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
-            if parsed.path in ("/v1/chat", "/v1/action") or parsed.path.startswith("/v1/confirm/"):
+            is_device_route = parsed.path.startswith("/v1/devices/") and (
+                parsed.path.endswith("/push") or parsed.path.endswith("/dnd")
+            )
+            if (
+                parsed.path in ("/v1/chat", "/v1/action")
+                or parsed.path.startswith("/v1/confirm/")
+                or is_device_route
+            ):
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                     return
@@ -313,6 +375,25 @@ def create_server(
             except (ValueError, UnicodeDecodeError) as exc:
                 _send_json(self, 400, {"ok": False, "error": str(exc)})
                 return
+
+            if is_device_route:
+                rest = parsed.path[len("/v1/devices/") :]
+                if rest.endswith("/push"):
+                    device_id = unquote(rest[: -len("/push")])
+                    if not device_id or "/" in device_id:
+                        _send_json(self, 400, {"ok": False, "error": "invalid_device_id"})
+                        return
+                    res = hub.push_to_device(device_id, body)
+                    _send_json(self, int(res.get("status", 200)), res)
+                    return
+                if rest.endswith("/dnd"):
+                    device_id = unquote(rest[: -len("/dnd")])
+                    if not device_id or "/" in device_id:
+                        _send_json(self, 400, {"ok": False, "error": "invalid_device_id"})
+                        return
+                    res = hub.set_dnd(device_id, body.get("dnd_active"))
+                    _send_json(self, int(res.get("status", 200)), res)
+                    return
 
             if parsed.path == "/v1/chat":
                 text = body.get("text", "")
@@ -362,7 +443,7 @@ def create_server(
 
             _send_json(self, 404, {"ok": False, "error": "not_found"})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _GatewayHTTPServer((host, port), Handler, hub)
 
 
 def build_orchestrator_from_env(

@@ -9,6 +9,8 @@
 !/pyproject.toml
 !/homevoice/
 !/homevoice/*.py
+!/homevoice/gadget_hub/
+!/homevoice/gadget_hub/*.py
 !/homevoice/brains/
 !/homevoice/brains/*.py
 !/examples/

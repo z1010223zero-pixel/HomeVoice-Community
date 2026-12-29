@@ -87,6 +87,9 @@ class JarvisOrchestratorTests(unittest.TestCase):
             ("以后把客厅灯亮度调到50%", "clarify"),
             ("客厅灯不要变亮", "reject"),
             ("客厅灯别变暗", "reject"),
+            ("明天把客厅灯亮度调到50%", "clarify"),
+            ("别开着客厅灯", "reject"),
+            ("不要关着空调", "reject"),
         ]
         rogue_exec = MockHomeExecutor(self.config.devices)
         rogue_jarvis = JarvisOrchestrator(self.config, rogue_exec, _RogueBrain())
@@ -108,6 +111,13 @@ class JarvisOrchestratorTests(unittest.TestCase):
         recovery = rogue_jarvis.handle_text("灯不亮了帮我打开")
         self.assertEqual(recovery["route"], "brain")
         self.assertEqual(recovery["brain_calls"], 1)
+
+        # Read-only AC status queries must not be falsely blocked by "调" inside "空调".
+        for q in ("客厅空调状态怎么样", "客厅空调开着吗"):
+            with self.subTest(query=q):
+                ans = self.jarvis.handle_text(q)
+                self.assertEqual(ans["route"], "brain")
+                self.assertEqual(self.executor.write_count, 0)
 
     def test_slow_brain_safe_control_and_tier_x_block(self):
         bright = self.jarvis.handle_text("客厅灯亮度调到50%")
