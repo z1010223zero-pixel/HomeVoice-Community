@@ -108,6 +108,8 @@ M1/M2 与自动化评测基准均对齐 [`PRODUCT_SPEC.md`](PRODUCT_SPEC.md) 第
 
 ## 4. Antigravity × GPT 并行协作分工方案（零文件冲突）
 
+> GPT 专属持续推进手册（分 Stage 工作流、独立分支、提交校验与汇报模板）见 [`GPT_TRACK_ROADMAP.md`](GPT_TRACK_ROADMAP.md)。
+
 双方严格按**波次（Wave）+ 独占文件集**并行推进，避免交叉改同一文件造成冲突：
 
 | 波次 | 负责方 | 分配任务 | 独占文件范围 | 验收与交付 |

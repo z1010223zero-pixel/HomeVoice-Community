@@ -18,8 +18,27 @@
 !/tests/
 !/tests/test_*.py
 !/tests/__init__.py
+!/tests/fixtures/
+!/tests/fixtures/*.json
 !/.github/
 !/.github/workflows/
 !/.github/workflows/*.yml
 !/tools/
 !/tools/*.py
+!/clients/
+!/clients/**
+!/bridges/
+!/bridges/**
+
+# Re-exclude caches, build outputs and local secrets inside allowed directories.
+**/__pycache__/
+*.pyc
+.gradle/
+build/
+**/build/
+local.properties
+*.keystore
+*.jks
+.env
+.env.*
+!.env.example

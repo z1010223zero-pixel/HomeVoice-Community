@@ -9,9 +9,9 @@
 | `homevoice/*.py` | 本仓库编写：离线模拟、零信任策略与审计链、执行器、快慢双脑编排、HTTP 网关与 Web 控制台、MCP stdio 桥接 | MIT；运行时仅使用 Python 标准库 |
 | `homevoice/brains/*.py` | 本仓库编写：`VoiceBrain` 插件接口、Mock 大脑、OpenAI 兼容适配器、豆包实时二进制协议编解码骨架、Gemini Live 协议骨架 | MIT；核心仅使用标准库，实时 WebSocket 连接按需使用可选依赖 `websockets` |
 | `examples/*.json` | 虚构设备和房间配置，无真实网络地址或凭据 | MIT |
-| `tests/*.py` | 配套单元测试和人工构造的中文测试句 | MIT；仅使用 `unittest`，零网络 |
+| `tests/*.py`、`tests/fixtures/*.json`、`tools/*.py` | 配套单元测试、人工构造中文测试句与评测/隐私扫描工具 | MIT；零网络 |
 | `Dockerfile` / `docker-compose.yml` / `.env.example` / `pyproject.toml` | 本仓库编写，仅含安全占位配置 | MIT |
-| `README.md` / `docs/*.md`（含 `GADGET_PROTOCOL.md`、`DEVICE_COMPATIBILITY_MATRIX.md`） | 本仓库编写（简体中文为主，含英文摘要） | MIT |
+| `README.md` / `docs/*.md`（含 `GADGET_PROTOCOL.md`、`DEVICE_COMPATIBILITY_MATRIX.md`、`GPT_TRACK_ROADMAP.md`） | 本仓库编写（简体中文为主，含英文摘要） | MIT |
 
 ## 后续规划中的可选外部依赖与生态边界
 

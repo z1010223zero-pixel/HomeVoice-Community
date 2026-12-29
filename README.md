@@ -111,6 +111,7 @@ python -X utf8 -m homevoice
 - **[`docs/GADGET_PROTOCOL.md`](docs/GADGET_PROTOCOL.md)** — `Gadget Wire Protocol` v0.1 RFC 草案（WebSocket 双通道、能力声明、主动推送、屏幕确认卡片）
 - **[`docs/DEVICE_COMPATIBILITY_MATRIX.md`](docs/DEVICE_COMPATIBILITY_MATRIX.md)** — 设备兼容性与真机长测矩阵（模板与 8 项采集维度）
 - **[`docs/BACKLOG_AND_ROADMAP.md`](docs/BACKLOG_AND_ROADMAP.md)** — 双轨待办、语音量化基线与 Antigravity × GPT 并行分工方案
+- **[`docs/GPT_TRACK_ROADMAP.md`](docs/GPT_TRACK_ROADMAP.md)** — GPT 专属持续推进路线图（Stage 1–4 工作流、文件边界与验收标准）
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 分层架构图、三条核心数据流与代码目录映射
 - [`docs/BRAINS_DOUBAO.md`](docs/BRAINS_DOUBAO.md) — 豆包（实时双工 / 方舟）与多大脑接入指南
 - [`docs/RIGHTS.md`](docs/RIGHTS.md) — MIT 许可声明与外部依赖合规边界
