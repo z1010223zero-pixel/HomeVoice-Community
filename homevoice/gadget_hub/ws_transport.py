@@ -7,6 +7,7 @@ import hashlib
 import os
 import secrets
 import socket
+import ssl
 import struct
 import threading
 from typing import Any, Mapping
@@ -291,11 +292,18 @@ def connect_websocket(
     headers: Mapping[str, str] | None = None,
     timeout: float = 5.0,
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+    use_tls: bool = False,
+    ssl_context: ssl.SSLContext | None = None,
+    server_hostname: str | None = None,
 ) -> WebSocketConnection:
-    """Open a pure-stdlib RFC 6455 WebSocket client connection over plain TCP."""
-    sock = socket.create_connection((host, port), timeout=timeout)
+    """Open a pure-stdlib RFC 6455 WebSocket client connection over TCP or TLS (WSS)."""
+    sock: socket.socket = socket.create_connection((host, port), timeout=timeout)
     try:
         sock.settimeout(timeout)
+        if use_tls or ssl_context is not None:
+            ctx = ssl_context or ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=server_hostname or host)
+            sock.settimeout(timeout)
         sec_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
         req_headers: dict[str, str] = {
             "Host": f"{host}:{port}",
