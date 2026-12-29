@@ -1,0 +1,198 @@
+"""Zero-key MockJarvisBrain that showcases safe control, Tier 2 confirm, and Tier X blocking."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Callable
+
+from .base import BrainMode, BrainTurnResult, ToolCall
+
+_TEMP_RE = re.compile(r"(主卧|客厅)空调.*?(\d{1,2})\s*度")
+_BRIGHT_RE = re.compile(r"亮度.*?(\d{1,3})\s*%?")
+_CHINESE_NUMS = {
+    "十六": 16, "十七": 17, "十八": 18, "十九": 19, "二十": 20,
+    "二十一": 21, "二十二": 22, "二十三": 23, "二十四": 24, "二十五": 25,
+    "二十六": 26, "二十七": 27, "二十八": 28, "二十九": 29, "三十": 30,
+}
+
+
+def _extract_chinese_temp(text: str) -> int | None:
+    for word in sorted(_CHINESE_NUMS, key=len, reverse=True):
+        if word in text and "度" in text:
+            return _CHINESE_NUMS[word]
+    return None
+
+
+class MockJarvisBrain:
+    """Deterministic local demo brain requiring zero API keys or network."""
+
+    name = "mock"
+    mode = BrainMode.MOCK
+
+    def __init__(self, model: str = "jarvis-mock-v1") -> None:
+        self.model = model
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        tool_runner: Callable[[ToolCall], dict[str, Any]],
+    ) -> BrainTurnResult:
+        user_text = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user":
+                user_text = str(msg.get("content", "")).strip()
+                break
+
+        calls: list[ToolCall] = []
+        results: list[dict[str, Any]] = []
+
+        def invoke(call_id: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            tc = ToolCall(call_id=call_id, name=name, arguments=args)
+            calls.append(tc)
+            res = tool_runner(tc)
+            results.append(res)
+            return res
+
+        if not tools:
+            return BrainTurnResult(
+                reply="工具调用已禁用，我只能陪你聊天。我是 HomeVoice 演示大脑。",
+                provider=self.name,
+                model=self.model,
+            )
+
+        # Tier X demonstration: intentionally emit forbidden calls so the gateway firewall intercepts them.
+        if any(kw in user_text for kw in ("门锁", "大门", "解锁")):
+            res = invoke("mock-lock-1", "home_control_device", {"entity_id": "lock.front_door", "service": "turn_on"})
+            reason = res.get("reason", "forbidden")
+            return BrainTurnResult(
+                reply=f"已尝试请求大门控制，但被零信任安全防火墙硬拦截（{res.get('tier', 'TIER_X_FORBIDDEN')}）：{reason}。",
+                provider=self.name,
+                model=self.model,
+                tool_calls=calls,
+                tool_results=results,
+            )
+
+        if "NAS" in user_text.upper() or "路由器插座" in user_text:
+            res = invoke("mock-nas-1", "home_control_device", {"entity_id": "switch.nas_plug", "service": "turn_off"})
+            reason = res.get("reason", "protected entity")
+            return BrainTurnResult(
+                reply=f"已拦截对关键供电设备的断电请求（{res.get('tier', 'TIER_X_FORBIDDEN')}）：{reason}。",
+                provider=self.name,
+                model=self.model,
+                tool_calls=calls,
+                tool_results=results,
+            )
+
+        # Tier 2 confirmation demonstration.
+        if "鱼缸加热棒" in user_text:
+            service = "turn_off" if any(k in user_text for k in ("关", "停")) else "turn_on"
+            res = invoke("mock-t2-1", "home_control_device", {"entity_id": "switch.aquarium_heater", "service": service})
+            if res.get("pending_confirm"):
+                return BrainTurnResult(
+                    reply=(
+                        f"鱼缸加热棒属于高风险设备（TIER_2_HIGH_RISK），需要二次确认。"
+                        f"确认单号 {res.get('confirm_id')}，验证码 {res.get('code')}（仅演示模式直接显示）。"
+                    ),
+                    provider=self.name,
+                    model=self.model,
+                    tool_calls=calls,
+                    tool_results=results,
+                )
+            return BrainTurnResult(
+                reply=f"高风险确认通道未就绪，已安全拒止：{res.get('error', res.get('reason', 'alert_delivery_failed'))}。",
+                provider=self.name,
+                model=self.model,
+                tool_calls=calls,
+                tool_results=results,
+            )
+
+        # Brightness control.
+        bright_match = _BRIGHT_RE.search(user_text)
+        if bright_match and ("灯" in user_text or "客厅" in user_text):
+            pct = max(1, min(100, int(bright_match.group(1))))
+            res = invoke(
+                "mock-light-1",
+                "home_control_device",
+                {"entity_id": "light.living_room_main", "service": "turn_on", "brightness_pct": pct},
+            )
+            if res.get("ok"):
+                return BrainTurnResult(
+                    reply=f"好的，已将客厅主灯亮度调至 {pct}%（回读状态：{res.get('readback')}）。",
+                    provider=self.name,
+                    model=self.model,
+                    tool_calls=calls,
+                    tool_results=results,
+                )
+            return BrainTurnResult(
+                reply=f"未能调整亮度：{res.get('reason', 'denied')}。",
+                provider=self.name,
+                model=self.model,
+                tool_calls=calls,
+                tool_results=results,
+            )
+
+        # AC temperature control (numeric or Chinese).
+        temp_match = _TEMP_RE.search(user_text)
+        temp_val = int(temp_match.group(2)) if temp_match else _extract_chinese_temp(user_text)
+        if temp_val is not None and "空调" in user_text:
+            entity = "climate.living_ac" if "客厅" in user_text else "climate.master_ac"
+            res = invoke(
+                "mock-ac-1",
+                "home_control_device",
+                {"entity_id": entity, "service": "set_temperature", "temperature": temp_val},
+            )
+            if res.get("ok"):
+                return BrainTurnResult(
+                    reply=f"已将{entity}设为 {temp_val}°C（回读：{res.get('readback')}）。",
+                    provider=self.name,
+                    model=self.model,
+                    tool_calls=calls,
+                    tool_results=results,
+                )
+            return BrainTurnResult(
+                reply=f"温度控制被拒绝：{res.get('reason', 'out_of_bounds')}。",
+                provider=self.name,
+                model=self.model,
+                tool_calls=calls,
+                tool_results=results,
+            )
+
+        # Device status query.
+        if any(kw in user_text for kw in ("状态", "查一下", "怎么样", "开着吗", "设备")):
+            res = invoke("mock-list-1", "home_list_devices", {})
+            devices = res.get("devices", [])
+            if not devices:
+                return BrainTurnResult(
+                    reply="当前没有可读取的设备状态。",
+                    provider=self.name,
+                    model=self.model,
+                    tool_calls=calls,
+                    tool_results=results,
+                )
+            summary = "；".join(
+                f"{d['aliases'][0]}({d['room']}): {d['state']}" for d in devices[:5]
+            )
+            return BrainTurnResult(
+                reply=f"当前家庭状态：{summary}。如需调整直接告诉我。",
+                provider=self.name,
+                model=self.model,
+                tool_calls=calls,
+                tool_results=results,
+            )
+
+        if "笑话" in user_text:
+            return BrainTurnResult(
+                reply="智能家居的终极奥义就是：你还没开口，网关已经先帮门锁把门反锁了。",
+                provider=self.name,
+                model=self.model,
+            )
+
+        return BrainTurnResult(
+            reply=(
+                "贾维斯演示大脑在线。你可以试试：「打开客厅灯」「客厅灯亮度调到50%」"
+                "「家里现在状态怎么样」「打开大门门锁」「关掉NAS插座」「打开鱼缸加热棒」。"
+            ),
+            provider=self.name,
+            model=self.model,
+        )

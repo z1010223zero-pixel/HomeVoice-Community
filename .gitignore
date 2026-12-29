@@ -2,8 +2,14 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/Dockerfile
+!/docker-compose.yml
+!/.env.example
+!/pyproject.toml
 !/homevoice/
 !/homevoice/*.py
+!/homevoice/brains/
+!/homevoice/brains/*.py
 !/examples/
 !/examples/*.json
 !/docs/

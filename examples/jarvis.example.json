@@ -1,0 +1,71 @@
+{
+  "devices": {
+    "light.living_room_main": {
+      "aliases": ["灯", "客厅灯", "客厅主灯"],
+      "room": "客厅",
+      "capabilities": ["on_off", "brightness", "color_temp"]
+    },
+    "climate.master_ac": {
+      "aliases": ["主卧空调"],
+      "room": "主卧",
+      "capabilities": ["on_off", "temperature"]
+    },
+    "climate.living_ac": {
+      "aliases": ["客厅空调"],
+      "room": "客厅",
+      "capabilities": ["on_off", "temperature"]
+    },
+    "remote.living_tv": {
+      "aliases": ["客厅电视", "电视"],
+      "room": "客厅",
+      "capabilities": ["ir"]
+    },
+    "switch.aquarium_heater": {
+      "aliases": ["鱼缸加热棒"],
+      "room": "客厅",
+      "capabilities": ["on_off"]
+    },
+    "lock.front_door": {
+      "aliases": ["大门门锁", "门锁"],
+      "room": "玄关",
+      "capabilities": ["lock"]
+    },
+    "switch.nas_plug": {
+      "aliases": ["NAS插座", "路由器插座"],
+      "room": "书房",
+      "capabilities": ["on_off"]
+    }
+  },
+  "policy": {
+    "read_entities": [
+      "light.living_room_main",
+      "climate.master_ac",
+      "climate.living_ac",
+      "remote.living_tv",
+      "switch.aquarium_heater",
+      "lock.front_door",
+      "switch.nas_plug"
+    ],
+    "safe_control_entities": [
+      "light.living_room_main",
+      "climate.master_ac",
+      "climate.living_ac",
+      "remote.living_tv"
+    ],
+    "confirm_required_entities": [
+      "switch.aquarium_heater"
+    ],
+    "protected_entities": [
+      "lock.front_door",
+      "switch.nas_plug"
+    ],
+    "ac_temp_min": 16,
+    "ac_temp_max": 30,
+    "rate_limit_per_min": 30,
+    "allow_inline_demo_confirm": true
+  },
+  "brain": {
+    "provider": "mock",
+    "allow_tools": true
+  }
+}

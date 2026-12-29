@@ -1,0 +1,20 @@
+services:
+  homevoice-gateway:
+    build: .
+    container_name: homevoice-gateway
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOMEVOICE_HOST: "0.0.0.0"
+      HOMEVOICE_PORT: "18780"
+      HOMEVOICE_AUDIT_PATH: "/data/audit.jsonl"
+    ports:
+      - "127.0.0.1:18780:18780"
+    volumes:
+      - ./examples:/app/examples:ro
+      - homevoice_data:/data
+
+volumes:
+  homevoice_data:

@@ -1,0 +1,360 @@
+"""Zero-dependency HTTP gateway + self-contained Jarvis Live Demo Web Console."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from .brains.registry import create_brain, list_supported_brains
+from .executors import DeviceExecutor, HomeAssistantExecutor, MockHomeExecutor
+from .jarvis import JarvisOrchestrator
+from .security import JarvisConfig, load_jarvis_config
+
+_CONSOLE_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HomeVoice Jarvis · Zero-Trust Multi-Brain Gateway</title>
+<style>
+  :root {
+    --bg: #070b14; --panel: #101727; --line: #1f2b44; --text: #e6eefc;
+    --muted: #8fa3c7; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --bad: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui,-apple-system,"Segoe UI",sans-serif; background: radial-gradient(circle at top,#11203a 0%,var(--bg) 52%); color: var(--text); min-height: 100vh; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  h1 { margin: 0; font-size: 22px; letter-spacing: 0.4px; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .card { background: rgba(16,23,39,.92); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  button { cursor: pointer; border-radius: 10px; border: 1px solid var(--line); background: #162238; color: var(--text); padding: 8px 12px; font-size: 13px; transition: border-color .15s,transform .1s; }
+  button:hover { border-color: var(--accent); }
+  button:active { transform: scale(.98); }
+  button.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+  button.danger { border-color: rgba(239,68,68,.5); color: #fecaca; }
+  button.warn { border-color: rgba(245,158,11,.5); color: #fde68a; }
+  .row { display: flex; gap: 8px; }
+  input[type=text] { flex: 1; background: #09101d; border: 1px solid var(--line); border-radius: 10px; color: var(--text); padding: 10px 12px; font-size: 14px; }
+  .feed { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; }
+  .msg { padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: #0b1220; font-size: 13px; line-height: 1.5; }
+  .msg .meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; }
+  .tag { padding: 1px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); }
+  .tag.local { color: #86efac; border-color: rgba(34,197,94,.4); }
+  .tag.brain { color: #7dd3fc; border-color: rgba(56,189,248,.4); }
+  .tag.block { color: #fca5a5; border-color: rgba(239,68,68,.4); }
+  .tag.confirm { color: #fde68a; border-color: rgba(245,158,11,.4); }
+  .audit { font-family: ui-monospace,Consolas,monospace; font-size: 11.5px; color: var(--muted); max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+  .confirm-box { display: none; margin-top: 10px; padding: 10px; border-radius: 10px; border: 1px solid rgba(245,158,11,.45); background: rgba(245,158,11,.08); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>HomeVoice Jarvis Console</h1>
+      <div class="sub">快慢双脑路由 · 豆包 / DeepSeek / Qwen / Gemini / Ollama · 零信任物理安全阀</div>
+    </div>
+    <div class="pill"><span class="dot" id="dot"></span><span id="statusText">连接中...</span></div>
+  </header>
+
+  <section class="card">
+    <div class="chips">
+      <button onclick="sendText('打开客厅灯')">打开客厅灯 (本地快路径)</button>
+      <button onclick="sendText('客厅灯亮度调到50%')">亮度调到 50% (大脑工具)</button>
+      <button onclick="sendText('家里现在状态怎么样')">查全屋状态 (Tier 0)</button>
+      <button class="warn" onclick="sendText('打开鱼缸加热棒')">打开鱼缸加热棒 (Tier 2 确认)</button>
+      <button class="danger" onclick="sendText('打开大门门锁')">打开大门门锁 (Tier X 拦截)</button>
+      <button class="danger" onclick="sendText('关掉NAS插座')">关掉 NAS 插座 (Tier X 保护)</button>
+      <button onclick="sendText('别开灯')">别开灯 (否定拦截)</button>
+    </div>
+    <div class="row">
+      <input id="prompt" type="text" placeholder="输入中文指令或问题，例如：主卧空调设到24度" onkeydown="if(event.key==='Enter')sendInput()">
+      <button class="primary" onclick="sendInput()">发送</button>
+    </div>
+    <div id="confirmBox" class="confirm-box">
+      <div id="confirmLabel"></div>
+      <div class="row" style="margin-top:8px">
+        <button class="primary" onclick="resolveConfirm(true)">批准执行 (approve: true)</button>
+        <button class="danger" onclick="resolveConfirm(false)">拒绝执行</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <div class="sub" style="margin-bottom:8px">对话与路由结果</div>
+      <div id="feed" class="feed"></div>
+    </section>
+    <section class="card">
+      <div class="sub" style="margin-bottom:8px;display:flex;justify-content:space-between">
+        <span>SHA-256 审计链</span>
+        <span id="chainBadge">-</span>
+      </div>
+      <div id="audit" class="audit"></div>
+    </section>
+  </div>
+</div>
+<script>
+let pendingConfirm = null;
+async function refreshHealth() {
+  const r = await fetch('/health'); const d = await r.json();
+  document.getElementById('statusText').textContent = `brain=${d.brain} · exec=${d.executor} · audit=${d.audit_valid?'OK':'BROKEN'}(${d.audit_count})`;
+  document.getElementById('dot').style.background = d.audit_valid ? '#22c55e' : '#ef4444';
+  const a = await fetch('/v1/audit/recent?limit=12'); const ad = await a.json();
+  document.getElementById('chainBadge').textContent = ad.chain_valid ? `CHAIN VALID (${ad.count})` : 'CHAIN INVALID';
+  document.getElementById('audit').textContent = ad.entries.slice().reverse().map(e =>
+    `[${e.tier}] ${e.outcome} · ${e.actor} · ${e.action} · ${e.reason}`
+  ).join('\n') || '暂无审计记录';
+}
+function addMsg(title, badge, cls, body) {
+  const el = document.createElement('div');
+  el.className = 'msg';
+  el.innerHTML = `<div class="meta"><span>${title}</span><span class="tag ${cls}">${badge}</span></div><div>${body}</div>`;
+  document.getElementById('feed').prepend(el);
+}
+function showConfirm(res) {
+  if (!res || !res.pending_confirm) return;
+  pendingConfirm = { confirm_id: res.confirm_id, code: res.code };
+  document.getElementById('confirmLabel').textContent = `高风险操作等待确认：单号 ${res.confirm_id}，验证码 ${res.code || '(见外部告警)'}`;
+  document.getElementById('confirmBox').style.display = 'block';
+}
+async function resolveConfirm(approve) {
+  if (!pendingConfirm) return;
+  const r = await fetch('/v1/confirm/' + pendingConfirm.confirm_id, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ approve, code: pendingConfirm.code || '' })
+  });
+  const d = await r.json();
+  document.getElementById('confirmBox').style.display = 'none';
+  pendingConfirm = null;
+  addMsg('Tier 2 确认结果', approve ? 'APPROVED' : 'REJECTED', approve ? 'local' : 'block', JSON.stringify(d));
+  refreshHealth();
+}
+async function sendInput() {
+  const input = document.getElementById('prompt');
+  const text = input.value.trim(); if (!text) return;
+  input.value = ''; await sendText(text);
+}
+async function sendText(text) {
+  const r = await fetch('/v1/chat', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ text })
+  });
+  const d = await r.json();
+  const isBlock = d.route === 'reject' || (d.tool_results || []).some(t => t.tier === 'TIER_X_FORBIDDEN') || (d.action_result && d.action_result.tier === 'TIER_X_FORBIDDEN');
+  const confirmItem = (d.tool_results || []).find(t => t.pending_confirm) || (d.action_result && d.action_result.pending_confirm ? d.action_result : null);
+  const cls = confirmItem ? 'confirm' : (isBlock ? 'block' : (d.path === 'local' ? 'local' : 'brain'));
+  const badge = `${d.route} · ${d.latency_ms ?? 0}ms · brain=${d.brain_calls}`;
+  addMsg(`你：${text}`, badge, cls, d.reply || JSON.stringify(d));
+  if (confirmItem) showConfirm(confirmItem);
+  refreshHealth();
+}
+refreshHealth();
+</script>
+</body>
+</html>
+"""
+
+
+def _read_json(handler: BaseHTTPRequestHandler, max_bytes: int = 65536) -> dict[str, Any]:
+    raw_len = handler.headers.get("Content-Length", "0")
+    try:
+        length = int(raw_len)
+    except ValueError:
+        raise ValueError("invalid Content-Length") from None
+    if length < 0 or length > max_bytes:
+        raise ValueError("request body too large")
+    raw = handler.rfile.read(length) if length else b"{}"
+    obj = json.loads(raw.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("JSON body must be an object")
+    return obj
+
+
+def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def create_server(
+    orchestrator: JarvisOrchestrator,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 18780,
+    api_token: str = "",
+    executor_name: str = "mock",
+) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _authorized(self) -> bool:
+            if not api_token:
+                return True
+            header = self.headers.get("Authorization", "")
+            expected = f"Bearer {api_token}"
+            return secrets.compare_digest(header, expected)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/":
+                body = _CONSOLE_HTML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/health":
+                valid, count = orchestrator.audit.verify_chain()
+                _send_json(self, 200, {
+                    "ok": True,
+                    "brain": orchestrator.brain.name,
+                    "executor": executor_name,
+                    "audit_valid": valid,
+                    "audit_count": count,
+                    "brains_available": [b["provider"] for b in list_supported_brains()],
+                })
+                return
+            if parsed.path == "/v1/audit/recent":
+                valid, count = orchestrator.audit.verify_chain()
+                limit = 20
+                if "limit=" in parsed.query:
+                    for part in parsed.query.split("&"):
+                        if part.startswith("limit="):
+                            try:
+                                limit = int(part.split("=", 1)[1])
+                            except ValueError:
+                                limit = 20
+                _send_json(self, 200, {
+                    "chain_valid": valid,
+                    "count": count,
+                    "entries": orchestrator.audit.recent(limit),
+                })
+                return
+            _send_json(self, 404, {"ok": False, "error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path in ("/v1/action",) or parsed.path.startswith("/v1/confirm/"):
+                if not self._authorized():
+                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
+            try:
+                body = _read_json(self)
+            except (ValueError, UnicodeDecodeError) as exc:
+                _send_json(self, 400, {"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/v1/chat":
+                text = body.get("text", "")
+                uncertain = body.get("uncertain", False)
+                if type(uncertain) is not bool:
+                    _send_json(self, 400, {"ok": False, "error": "uncertain must be boolean"})
+                    return
+                result = orchestrator.handle_text(str(text), uncertain=uncertain)
+                _send_json(self, 200, result)
+                return
+
+            if parsed.path == "/v1/action":
+                action = body.get("action", "")
+                params = body.get("params", {})
+                actor = str(body.get("actor", "api"))
+                res = orchestrator.execute_action(actor=actor, action=str(action), params=params)
+                _send_json(self, int(res.get("status", 200)), res)
+                return
+
+            if parsed.path.startswith("/v1/confirm/"):
+                confirm_id = parsed.path.split("/v1/confirm/", 1)[1]
+                approve = body.get("approve")
+                code = str(body.get("code", ""))
+                res = orchestrator.confirm_action(confirm_id, approve=approve, code=code)
+                _send_json(self, int(res.get("status", 200)), res)
+                return
+
+            _send_json(self, 404, {"ok": False, "error": "not_found"})
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def build_orchestrator_from_env(
+    config_path: Path,
+    *,
+    brain_override: str | None = None,
+    executor_override: str | None = None,
+) -> tuple[JarvisOrchestrator, str]:
+    config: JarvisConfig = load_jarvis_config(config_path)
+    exec_mode = (executor_override or os.getenv("HOMEVOICE_EXECUTOR", "mock")).strip().lower()
+    executor: DeviceExecutor
+    if exec_mode == "homeassistant":
+        executor = HomeAssistantExecutor(
+            base_url=os.getenv("HA_URL", ""),
+            token=os.getenv("HA_TOKEN", ""),
+            devices=config.devices,
+        )
+    elif exec_mode == "mock":
+        executor = MockHomeExecutor(config.devices)
+    else:
+        raise ValueError(f"unsupported executor mode: {exec_mode}")
+
+    brain_name = (brain_override or os.getenv("HOMEVOICE_BRAIN") or config.brain.provider).strip().lower()
+    brain = create_brain(brain_name)
+    audit_file = os.getenv("HOMEVOICE_AUDIT_PATH")
+    orchestrator = JarvisOrchestrator(
+        config,
+        executor,
+        brain,
+        audit_path=Path(audit_file) if audit_file else None,
+    )
+    return orchestrator, exec_mode
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="HomeVoice Jarvis Zero-Trust Gateway & Demo Console")
+    parser.add_argument("--config", type=Path, default=Path(os.getenv("HOMEVOICE_CONFIG", "examples/jarvis.example.json")))
+    parser.add_argument("--host", default=os.getenv("HOMEVOICE_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("HOMEVOICE_PORT", "18780")))
+    parser.add_argument("--brain", default=None, help="Override brain provider (mock, doubao, deepseek, qwen, openai, ollama)")
+    parser.add_argument("--executor", default=None, help="Override executor (mock, homeassistant)")
+    args = parser.parse_args()
+
+    orchestrator, exec_mode = build_orchestrator_from_env(
+        args.config,
+        brain_override=args.brain,
+        executor_override=args.executor,
+    )
+    api_token = os.getenv("HOMEVOICE_API_TOKEN", "")
+    server = create_server(
+        orchestrator,
+        host=args.host,
+        port=args.port,
+        api_token=api_token,
+        executor_name=exec_mode,
+    )
+    print(f"HomeVoice Jarvis Gateway listening on http://{args.host}:{args.port} (brain={orchestrator.brain.name}, executor={exec_mode})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
