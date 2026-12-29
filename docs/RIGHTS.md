@@ -11,20 +11,22 @@
 | `examples/*.json` | 虚构设备和房间配置，无真实网络地址或凭据 | MIT |
 | `tests/*.py` | 配套单元测试和人工构造的中文测试句 | MIT；仅使用 `unittest`，零网络 |
 | `Dockerfile` / `docker-compose.yml` / `.env.example` / `pyproject.toml` | 本仓库编写，仅含安全占位配置 | MIT |
-| `docs/*.md` / `README.md` | 本仓库编写（简体中文为主，含英文摘要） | MIT |
+| `README.md` / `docs/*.md`（含 `GADGET_PROTOCOL.md`、`DEVICE_COMPATIBILITY_MATRIX.md`） | 本仓库编写（简体中文为主，含英文摘要） | MIT |
 
-## 后续规划中的可选外部依赖边界
+## 后续规划中的可选外部依赖与生态边界
 
-以下组件在后续路线图中以**可选扩展**形式接入，**不会**在未核验许可前直接打包进本仓库：
+以下组件在后续路线图中以**可选扩展或协议适配**形式接入，**不会**在未核验许可前直接打包进本仓库：
 
-| 规划模块 | 预期外部依赖 | 合规与隔离约束 |
+| 规划模块 | 预期外部依赖 / 协议 | 合规与隔离约束 |
 |---|---|---|
-| `bridges/xiaoai/`（免刷机小爱桥接） | 社区开源的小米云端对话桥接库（如 MiGPT / xiaogpt 同类依赖） | 独立子目录与可选 Compose profile，明确记录依赖版本、上游许可与接口变动风险；小米账号凭据仅经 `.env` 注入 |
-| 实时全双工语音连接 | `websockets` | 声明在 `pyproject.toml` `[project.optional-dependencies].realtime` 中，按需安装 |
-| 本地语音前端（ASR / VAD） | `onnxruntime`、`numpy`、Paraformer / SenseVoice / Silero 模型权重 | 仅提供下载说明与校验值，不在 Git 仓库中分发模型权重 |
-| App 语音直达插件（豆包 / Gemini / ChatGPT） | 仅包含用户本地已安装官方 App 的包名、Intent / Shortcut 与社区维护的 JSON 规则 | 不分发第三方 App 安装包、不逆向破解接口、不包含 HA 控制权限 |
+| `open-xiaoai` 流式旧小爱适配（M3） | 开源 `open-xiaoai` 流式音频/事件协议 | 仅做网关协议适配与配置说明，不打包第三方固件镜像或私有二进制 |
+| `bridges/xiaoai/`（可选免刷机小爱桥接，M3） | 社区开源的小米云端对话桥接库（如 MiGPT / xiaogpt 同类依赖） | 独立子目录与可选 Compose profile，明确记录依赖版本、上游许可、轮询延迟（`~2–3s`）与接口变动风险；凭据仅经 `.env` 注入 |
+| `xiaozhi` 硬件协议兼容适配（M3） | 开源 `xiaozhi` WebSocket / Opus / Device-MCP 协议规范 | 网关层协议兼容，不直接搬运或分发外部固件仓库代码 |
+| 实时全双工语音连接（M1） | `websockets` | 声明在 `pyproject.toml` `[project.optional-dependencies].realtime` 中，按需安装 |
+| 端侧音频 / 离线唤醒 / 编解码（M1/M2） | 按需外部引入 `sherpa-onnx`、`libopus`、`onnxruntime`、`numpy` 及公开开源 KWS/VAD/ASR 模型权重 | 仅提供依赖声明、下载说明与校验值，不在 Git 仓库中分发闭源二进制或模型权重 |
 
-## 分发前核查要求
+## 合规红线与分发前核查要求
 
-- 严禁提交真实凭据、API Token、小米账号 Cookie、家庭内网地址、个人路径、录音或私有审计日志。
-- 新增任何第三方库或资源文件前，必须同步更新本表并记录版本、来源、许可证与署名要求。
+- **禁止逆向与绕过**：本仓库**不逆向破解任何第三方商业消费端 App（如豆包等）的私有协议**，也不分发第三方 App 安装包、绕过官方鉴权或引入脆弱的 UI 无障碍点击自动化。
+- **严禁泄密**：严禁提交真实凭据、API Token、小米账号 Cookie、家庭内网地址、作者私人设备型号、个人路径、录音或私有审计日志。
+- **变更登记**：新增任何第三方库、协议实现或资源文件前，必须同步更新本表并记录版本、来源、许可证与署名要求。
