@@ -6,7 +6,7 @@
 
 | 内容 | 来源与依赖 | 许可与分发说明 |
 |---|---|---|
-| `homevoice/*.py`、`homevoice/gadget_hub/*.py` | 本仓库编写：离线模拟、零信任策略与审计链、严格回读执行器、快慢双脑编排、HTTP 网关、RFC 6455 WS Gadget Hub、`xiaozhi` 适配、OpenAI 兼容入口、告警发送器、`.env` 加载、MCP stdio 桥接 | MIT；运行时仅使用 Python 标准库 |
+| `homevoice/*.py`、`homevoice/gadget_hub/*.py` | 本仓库编写：离线模拟、零信任策略与审计链、严格回读执行器、快慢双脑编排、HTTP 网关、RFC 6455 WS Gadget Hub、`xiaozhi` 与 `open-xiaoai` 适配、多房间推送仲裁、设备侧工具调用、OpenAI 兼容入口、告警发送器、`.env` 加载、MCP stdio 桥接 | MIT；运行时仅使用 Python 标准库 |
 | `homevoice/brains/*.py` | 本仓库编写：`VoiceBrain` 插件接口、Mock 大脑、OpenAI 兼容适配器、豆包实时/Gemini Live 真并发全双工适配器 | MIT；核心仅使用标准库，实时 WebSocket 连接按需使用可选依赖 `websockets` |
 | `clients/linux-gadget/*`、`clients/android-gadget/*` | 本仓库编写：Linux 参考 Gadget 客户端、原生 Kotlin API 26+ 旧安卓 Kiosk 客户端源码 | MIT；无模型权重或闭源二进制 |
 | `bridges/xiaoai/*` | 本仓库编写：可选免刷机小爱半双工云桥（默认关闭，独立 Compose profile） | MIT；可选外部依赖见下表 `miservice==3.0.1` |
@@ -22,8 +22,9 @@
 
 | 规划模块 | 预期外部依赖 / 协议 | 合规与隔离约束 |
 |---|---|---|
-| `open-xiaoai` 流式旧小爱适配（M3） | 开源 `open-xiaoai` 流式音频/事件协议 | 仅做网关协议适配与配置说明，不打包第三方固件镜像或私有二进制 |
+| `open-xiaoai` 流式旧小爱适配（已实现） | 仅适配开放流式 WebSocket 协议（`homevoice/gadget_hub/open_xiaoai_adapter.py`） | 纯标准库实现，不打包第三方固件镜像或私有二进制 |
 | `bridges/xiaoai/requirements.txt`（可选免刷机小爱桥接） | `miservice==3.0.1`（MIT，上游 `https://github.com/Yonsm/MiService`，已锁定 SHA-256：`54d038808248fa0a5c1a1ec0140e2540605ef948283eb5e08fcdcf6724d27be`） | 独立子目录与可选 Compose profile，默认关闭，披露 `~2–3s` 轮询延迟与上游风险；凭据仅经独立 `.env` 注入 |
+| `clients/android-gadget/build.gradle.kts` | `com.squareup.okhttp3:okhttp:4.12.0`（Apache-2.0）；测试依赖 `junit:junit:4.13.2`（EPL-1.0）、`org.json:json:20240303`（JSON License） | 由 Gradle 在构建时从 Maven Central 拉取，不在 Git 仓库提交 APK 或 JAR |
 | `xiaozhi` 硬件协议兼容适配（M3） | 开源 `xiaozhi` WebSocket / Opus / Device-MCP 协议规范 | 网关层协议兼容，不直接搬运或分发外部固件仓库代码 |
 | 实时全双工语音连接（M1） | `websockets` | 声明在 `pyproject.toml` `[project.optional-dependencies].realtime` 中，按需安装 |
 | 端侧音频 / 离线唤醒 / 编解码（M1/M2） | 按需外部引入 `sherpa-onnx`、`libopus`、`onnxruntime`、`numpy` 及公开开源 KWS/VAD/ASR 模型权重 | 仅提供依赖声明、下载说明与校验值，不在 Git 仓库中分发闭源二进制或模型权重 |

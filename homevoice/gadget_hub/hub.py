@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import secrets
 import threading
 import time
@@ -35,11 +36,16 @@ from .ws_transport import OPCODE_BINARY, OPCODE_TEXT, WebSocketConnection, WebSo
 AudioHandler = Callable[["ConnectedGadget", bytes], bytes | None]
 
 
+_FORBIDDEN_TOOL_RE = re.compile(r"^(?:shell|exec|eval|system|cmd|file)(?:$|[._:-])", re.IGNORECASE)
+_VALID_ROUTING_STRATEGIES = frozenset({"last_active", "room", "broadcast"})
+
+
 @dataclass
 class ConnectedGadget:
     hello: GadgetHello
     conn: WebSocketConnection
     connected_at: float = field(default_factory=time.time)
+    last_active_at: float = field(default_factory=time.monotonic)
     dnd_active: bool = False
     active_session_id: str | None = None
     active_turn_id: str | None = None
@@ -74,6 +80,7 @@ class ConnectedGadget:
             "uplink_audio_bytes": self.uplink_audio_bytes,
             "telemetry": dict(self.last_telemetry),
             "connected_at": self.connected_at,
+            "last_active_at": self.last_active_at,
         }
 
 
@@ -124,12 +131,17 @@ class GadgetHub:
         conn: WebSocketConnection,
         gadget: ConnectedGadget,
         prev_timeout: float | None = None,
-    ) -> None:
-        """Atomically move a pre-hello connection into the online device registry."""
+    ) -> bool:
+        """Atomically move a pre-hello connection into the online device registry.
+
+        Returns False if the connection was already closed (e.g. by close_all()).
+        """
         old_conn: WebSocketConnection | None = None
         device_id = gadget.hello.device_id
         with self._lock:
             self._pre_hello_conns.discard(conn)
+            if conn.closed:
+                return False
             if device_id in self._dnd_states:
                 self._dnd_states.move_to_end(device_id)
                 gadget.dnd_active = self._dnd_states[device_id]
@@ -140,10 +152,11 @@ class GadgetHub:
         conn.set_timeout(prev_timeout)
         if old_conn is not None:
             old_conn.close()
+        return True
 
-    def register_external_gadget(self, gadget: ConnectedGadget) -> None:
+    def register_external_gadget(self, gadget: ConnectedGadget) -> bool:
         """Register an adapted device (e.g. xiaozhi_esp32) in the unified registry."""
-        self.promote_pre_hello_to_device(gadget.conn, gadget, gadget.conn.get_timeout())
+        return self.promote_pre_hello_to_device(gadget.conn, gadget, gadget.conn.get_timeout())
 
     def unregister_external_gadget(self, gadget: ConnectedGadget) -> None:
         with self._lock:
@@ -197,6 +210,8 @@ class GadgetHub:
             gadget = self._devices.get(device_id)
         if gadget is None:
             return {"ok": False, "status": 404, "error": "device_offline"}
+        if gadget.conn.closed:
+            return {"ok": False, "status": 503, "error": "device_disconnected"}
         if not gadget.hello.capabilities.screen:
             return {"ok": False, "status": 409, "error": "device_has_no_screen"}
         card = build_ui_card(
@@ -215,7 +230,199 @@ class GadgetHub:
             gadget.send_json(card)
         except OSError:
             return {"ok": False, "status": 503, "error": "send_failed"}
+        if gadget.conn.closed:
+            return {"ok": False, "status": 503, "error": "device_disconnected"}
         return {"ok": True, "status": 200, "device_id": device_id, "card_id": card_id}
+
+    def build_screen_alert_sender(self, device_id: str) -> Callable[[dict[str, Any]], bool]:
+        """Build a Tier-2 AlertSender backed by a bound screen-equipped Gadget (fail-closed)."""
+        target_id = device_id.strip()
+
+        def _send(alert_payload: dict[str, Any]) -> bool:
+            confirm_id = str(alert_payload.get("confirm_id", ""))
+            action = str(alert_payload.get("action", "ha.control"))
+            params = alert_payload.get("params", {})
+            entity_id = str(params.get("entity_id", "")) if isinstance(params, dict) else ""
+            service = str(params.get("service", "")) if isinstance(params, dict) else ""
+            res = self.send_tier2_confirm_card(
+                target_id,
+                card_id=f"confirm-{confirm_id}",
+                confirm_id=confirm_id,
+                title="需要确认高风险操作",
+                body=f"动作: {action} ({entity_id} -> {service})，请在 60 秒内确认（单号 {confirm_id}）。",
+                ttl_s=60,
+            )
+            return bool(res.get("ok"))
+
+        return _send
+
+    def invoke_device_tool(
+        self,
+        device_id: str,
+        *,
+        tool: Any,
+        params: dict[str, Any] | None = None,
+        timeout_s: float = 5.0,
+        actor: str = "api",
+    ) -> dict[str, Any]:
+        """Invoke a device-declared local_mcp_tools capability with strict allowlist gating."""
+        if not isinstance(tool, str) or not tool.strip():
+            return {"ok": False, "status": 400, "error": "invalid_tool"}
+        tool_name = tool.strip()
+        if params is not None and not isinstance(params, dict):
+            return {"ok": False, "status": 400, "error": "params_must_be_object"}
+        if type(timeout_s) not in (int, float) or not (0.1 <= float(timeout_s) <= 30.0):
+            return {"ok": False, "status": 400, "error": "timeout_s_out_of_bounds"}
+
+        if _FORBIDDEN_TOOL_RE.match(tool_name):
+            self.orchestrator.audit.append(
+                actor=actor,
+                action="gadget.tool_invoke",
+                tier=Tier.TIER_X_FORBIDDEN,
+                outcome="denied",
+                reason=f"forbidden device tool: {tool_name}",
+                params={"device_id": device_id, "tool": tool_name},
+            )
+            return {"ok": False, "status": 403, "error": "tool_forbidden", "tool": tool_name}
+
+        call_id = f"call-{secrets.token_hex(6)}"
+        evt = threading.Event()
+        box: dict[str, Any] = {}
+        with self._lock:
+            gadget = self._devices.get(device_id)
+            if gadget is None:
+                return {"ok": False, "status": 404, "error": "device_offline"}
+            if gadget.conn.closed:
+                return {"ok": False, "status": 503, "error": "device_disconnected"}
+            if tool_name not in gadget.hello.capabilities.local_mcp_tools:
+                allow_ok = False
+            else:
+                allow_ok = True
+                gadget.pending_tools[call_id] = (evt, box)
+
+        if not allow_ok:
+            self.orchestrator.audit.append(
+                actor=actor,
+                action="gadget.tool_invoke",
+                tier=Tier.TIER_X_FORBIDDEN,
+                outcome="denied",
+                reason="tool not declared in device capabilities.local_mcp_tools",
+                params={"device_id": device_id, "tool": tool_name},
+            )
+            return {"ok": False, "status": 403, "error": "tool_not_allowlisted", "tool": tool_name}
+
+        try:
+            gadget.send_json({
+                "v": PROTOCOL_VERSION,
+                "type": "tool_invoke",
+                "call_id": call_id,
+                "tool": tool_name,
+                "params": dict(params or {}),
+                "timeout_ms": int(float(timeout_s) * 1000),
+            })
+        except OSError:
+            with self._lock:
+                gadget.pending_tools.pop(call_id, None)
+            return {"ok": False, "status": 503, "error": "send_failed"}
+        if gadget.conn.closed:
+            with self._lock:
+                gadget.pending_tools.pop(call_id, None)
+            return {"ok": False, "status": 503, "error": "device_disconnected"}
+
+        if not evt.wait(timeout=float(timeout_s)):
+            with self._lock:
+                gadget.pending_tools.pop(call_id, None)
+            self.orchestrator.audit.append(
+                actor=actor,
+                action="gadget.tool_invoke",
+                tier=Tier.TIER_1_SAFE_CONTROL,
+                outcome="timeout",
+                reason=f"device tool timeout after {timeout_s}s",
+                params={"device_id": device_id, "tool": tool_name, "call_id": call_id},
+            )
+            return {"ok": False, "status": 504, "error": "tool_timeout", "call_id": call_id}
+
+        if box.get("error") == "device_disconnected":
+            return {"ok": False, "status": 503, "error": "device_disconnected", "call_id": call_id}
+
+        ok = bool(box.get("ok", False))
+        self.orchestrator.audit.append(
+            actor=actor,
+            action="gadget.tool_invoke",
+            tier=Tier.TIER_1_SAFE_CONTROL,
+            outcome="ok" if ok else "failed",
+            reason=str(box.get("error", "completed")),
+            params={"device_id": device_id, "tool": tool_name, "call_id": call_id},
+        )
+        return {
+            "ok": ok,
+            "status": 200 if ok else 502,
+            "device_id": device_id,
+            "call_id": call_id,
+            "tool": tool_name,
+            "result": box.get("result"),
+            "error": box.get("error"),
+        }
+
+    def push_routed(self, raw_body: dict[str, Any]) -> dict[str, Any]:
+        """Route a proactive push by device_id, room, last_active, or broadcast."""
+        if not isinstance(raw_body, dict):
+            return {"ok": False, "status": 400, "error": "invalid_push_request", "reason": "body must be a JSON object"}
+
+        device_id = raw_body.get("device_id")
+        if device_id is not None:
+            if not isinstance(device_id, str) or not device_id.strip():
+                return {"ok": False, "status": 400, "error": "invalid_device_id"}
+            return self.push_to_device(device_id.strip(), raw_body)
+
+        raw_strategy = raw_body.get("strategy", "last_active")
+        if not isinstance(raw_strategy, str) or raw_strategy not in _VALID_ROUTING_STRATEGIES:
+            return {"ok": False, "status": 400, "error": "invalid_strategy"}
+        room = raw_body.get("room")
+        if room is not None and not isinstance(room, str):
+            return {"ok": False, "status": 400, "error": "room_must_be_string"}
+        room_clean = room.strip() if isinstance(room, str) else ""
+        strategy = "room" if room_clean and raw_strategy == "last_active" else raw_strategy
+        if strategy == "room" and not room_clean:
+            return {"ok": False, "status": 400, "error": "room_required"}
+
+        with self._lock:
+            eligible = [g for g in self._devices.values() if g.hello.capabilities.proactive_push]
+
+        if not eligible:
+            return {"ok": False, "status": 404, "error": "no_online_device"}
+
+        if strategy == "room":
+            in_room = [g for g in eligible if g.hello.room == room_clean]
+            if not in_room:
+                return {"ok": False, "status": 404, "error": "no_device_in_room", "room": room_clean}
+            chosen = max(in_room, key=lambda g: g.last_active_at)
+            res = self.push_to_device(chosen.hello.device_id, raw_body)
+            res["strategy"] = "room"
+            res["room"] = room_clean
+            return res
+
+        if strategy == "last_active":
+            chosen = max(eligible, key=lambda g: g.last_active_at)
+            res = self.push_to_device(chosen.hello.device_id, raw_body)
+            res["strategy"] = "last_active"
+            return res
+
+        # broadcast: deliver independently to each eligible device honoring its own DND/allowlist.
+        results: list[dict[str, Any]] = []
+        for gadget in eligible:
+            results.append(self.push_to_device(gadget.hello.device_id, raw_body))
+        any_ok = any(bool(r.get("ok")) for r in results)
+        all_forbidden = bool(results) and all(r.get("status") == 403 for r in results)
+        status = 200 if any_ok else (403 if all_forbidden else int(results[0].get("status", 500)))
+        return {
+            "ok": any_ok,
+            "status": status,
+            "strategy": "broadcast",
+            "delivered_count": sum(1 for r in results if r.get("ok")),
+            "total_targets": len(results),
+            "results": results,
+        }
 
     def push_to_device(self, device_id: str, raw_body: dict[str, Any]) -> dict[str, Any]:
         """Handle an external Agent Proactive Push request honoring DND and urgent allowlists."""
@@ -336,7 +543,8 @@ class GadgetHub:
                 return
 
             gadget = ConnectedGadget(hello=hello, conn=conn)
-            self.promote_pre_hello_to_device(conn, gadget, prev_timeout)
+            if not self.promote_pre_hello_to_device(conn, gadget, prev_timeout):
+                return
 
             gadget.send_json(
                 build_welcome(
@@ -389,6 +597,7 @@ class GadgetHub:
         if direction != AUDIO_PREFIX_UPLINK:
             gadget.send_json(build_error("invalid_direction", "uplink audio frames must use prefix 0x01"))
             return
+        gadget.last_active_at = time.monotonic()
         gadget.uplink_audio_frames += 1
         gadget.uplink_audio_bytes += len(audio_bytes)
         if self.audio_handler is not None:
@@ -412,6 +621,7 @@ class GadgetHub:
             return
 
         if msg_type == "wake_detected":
+            gadget.last_active_at = time.monotonic()
             sid = msg.get("session_id")
             tid = msg.get("turn_id")
             gadget.active_session_id = str(sid) if sid is not None else gadget.active_session_id
@@ -420,6 +630,7 @@ class GadgetHub:
             return
 
         if msg_type == "barge_in":
+            gadget.last_active_at = time.monotonic()
             sid = msg.get("session_id") or gadget.active_session_id
             tid = msg.get("turn_id") or gadget.active_turn_id
             reason = str(msg.get("reason", "user_speech"))
@@ -472,6 +683,7 @@ class GadgetHub:
         gadget.send_json(build_error("unknown_type", f"unsupported message type: {msg_type}"))
 
     def _handle_ui_action(self, gadget: ConnectedGadget, msg: dict[str, Any]) -> None:
+        gadget.last_active_at = time.monotonic()
         if not gadget.hello.capabilities.screen:
             gadget.send_json(build_error("screen_disabled", "device did not declare screen capability"))
             return

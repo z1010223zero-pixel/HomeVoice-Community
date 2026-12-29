@@ -28,7 +28,12 @@ def mcp_tools_schema() -> list[dict[str, Any]]:
     return tools
 
 
-def handle_rpc_message(msg: dict[str, Any], orchestrator: JarvisOrchestrator) -> dict[str, Any] | None:
+def handle_rpc_message(
+    msg: dict[str, Any],
+    orchestrator: JarvisOrchestrator,
+    *,
+    actor: str = "mcp-client",
+) -> dict[str, Any] | None:
     """Handle one MCP JSON-RPC 2.0 message and return a response dict (or None for notifications)."""
     method = msg.get("method")
     msg_id = msg.get("id")
@@ -65,7 +70,7 @@ def handle_rpc_message(msg: dict[str, Any], orchestrator: JarvisOrchestrator) ->
             arguments = {}
         result = orchestrator.run_tool_call(
             ToolCall(call_id=str(msg_id or "mcp"), name=name, arguments=arguments),
-            actor="mcp-client",
+            actor=actor,
         )
         is_error = not bool(result.get("ok")) and not bool(result.get("pending_confirm"))
         return {
