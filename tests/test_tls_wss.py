@@ -249,6 +249,30 @@ class NativeTlsWssTests(unittest.TestCase):
                     self.assertEqual(json.loads(ws_xz.recv_frame()[1].decode("utf-8"))["transport"], "websocket")
                 finally:
                     ws_xz.close()
+
+                # 6. Server enforces TLS 1.2 minimum and certificate hostname verification.
+                self.assertEqual(server.tls_context.minimum_version, ssl.TLSVersion.TLSv1_2)
+                with self.assertRaises(ssl.SSLCertVerificationError):
+                    connect_websocket(
+                        "127.0.0.1",
+                        port,
+                        "/v1/gadget/ws",
+                        headers=headers,
+                        use_tls=True,
+                        ssl_context=client_ctx,
+                        server_hostname="localhost",
+                    )
+
+                downgrade_ctx = ssl.create_default_context(cafile=str(cert_path))
+                try:
+                    downgrade_ctx.maximum_version = ssl.TLSVersion.TLSv1_1
+                except (ValueError, ssl.SSLError):
+                    downgrade_ctx = None
+                if downgrade_ctx is not None:
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as raw_sock:
+                        with self.assertRaises((ssl.SSLError, ConnectionResetError, OSError)):
+                            with downgrade_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1"):
+                                pass
             finally:
                 server.shutdown()
                 server.server_close()

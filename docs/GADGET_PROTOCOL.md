@@ -27,6 +27,8 @@
     - `0x01`：上行音频帧（Gadget → Gateway）
     - `0x02`：下行音频帧（Gateway → Gadget）
     - 默认推荐格式：**Opus**（16kHz、单声道、20ms/60ms 帧长），低带宽适配 Wi-Fi 环境；局域网调试允许协商 `pcm_s16le`（16kHz、单声道）。
+    - **下行 `pcm_s16le` 分帧与状态顺序**：当网关通过 `GadgetRealtimeBridge`（默认 `HOMEVOICE_GADGET_BRIDGE=auto`，可设为 `off` 关闭）桥接 `REALTIME_DUPLEX` 大脑时，服务端会自动将异频 PCM（如 24kHz → 16kHz）重采样并严格按 `20ms`（`0x02` + `640` 字节，总长 **`641` 字节**）切帧下发；轮次结束（`turn_complete` / `tts_finished`）时尾帧补零对齐到固定帧长。同时，网关保证在首帧下行音频之前先发送 `avatar_state: "speaking"`，以确保终端在打断后正确解除静音状态。
+    - **屏幕确认通道绑定**：网关支持通过 `HOMEVOICE_SCREEN_ALERT_DEVICE=<device_id>`（或 CLI `--screen-alert-device`）将 Tier-2 高风险二次确认卡路由到指定在线带屏终端；若已配置 Webhook/Telegram 则组合投递，任一通道成功即放行，全部不可用或终端离线时严格 fail-closed 返回 `503`。
 
 ### 2.2 生态输入适配层（规划）
 

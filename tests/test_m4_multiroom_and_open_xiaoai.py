@@ -297,7 +297,7 @@ class M4MultiRoomAndOpenXiaoAITests(unittest.TestCase):
             self.assertEqual(body_u["error"], "tool_not_allowlisted")
 
             # Forbidden shell/eval/system/cmd/file variants -> 403
-            for bad_tool in ("shell.exec", "shell_exec", "exec_cmd", "eval.run", "system.reboot", "cmd.exec", "file"):
+            for bad_tool in ("shell.exec", "shell_exec", "shell/exec", "exec_cmd", "eval.run", "system.reboot", "cmd.exec", "file", "file/read"):
                 with self.subTest(bad_tool=bad_tool):
                     st_s, body_s = _http_json(
                         "POST",

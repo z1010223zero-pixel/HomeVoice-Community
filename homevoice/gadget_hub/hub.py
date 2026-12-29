@@ -36,7 +36,7 @@ from .ws_transport import OPCODE_BINARY, OPCODE_TEXT, WebSocketConnection, WebSo
 AudioHandler = Callable[["ConnectedGadget", bytes], bytes | None]
 
 
-_FORBIDDEN_TOOL_RE = re.compile(r"^(?:shell|exec|eval|system|cmd|file)(?:$|[._:-])", re.IGNORECASE)
+_FORBIDDEN_TOOL_RE = re.compile(r"^(?:shell|exec|eval|system|cmd|file)(?:$|[._:/-])", re.IGNORECASE)
 _VALID_ROUTING_STRATEGIES = frozenset({"last_active", "room", "broadcast"})
 
 
@@ -94,11 +94,13 @@ class GadgetHub:
         urgent_push_agents: set[str] | frozenset[str] | None = None,
         session_timeout_s: int = 120,
         audio_handler: AudioHandler | None = None,
+        realtime_bridge: Any | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.urgent_push_agents = frozenset(a.strip() for a in (urgent_push_agents or set()) if a.strip())
         self.session_timeout_s = int(session_timeout_s)
         self.audio_handler = audio_handler
+        self.realtime_bridge = realtime_bridge
         self._devices: dict[str, ConnectedGadget] = {}
         self._pre_hello_conns: set[WebSocketConnection] = set()
         self._dnd_states: OrderedDict[str, bool] = OrderedDict()
@@ -168,6 +170,8 @@ class GadgetHub:
         for evt, box in pending:
             box.setdefault("error", "device_disconnected")
             evt.set()
+        if self.realtime_bridge is not None:
+            self.realtime_bridge.on_disconnect(gadget)
 
     def list_devices(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -194,6 +198,8 @@ class GadgetHub:
             g.conn.close()
         for conn in pre_hello:
             conn.close()
+        if self.realtime_bridge is not None:
+            self.realtime_bridge.close()
 
     def send_tier2_confirm_card(
         self,
@@ -324,7 +330,7 @@ class GadgetHub:
             with self._lock:
                 gadget.pending_tools.pop(call_id, None)
             return {"ok": False, "status": 503, "error": "send_failed"}
-        if gadget.conn.closed:
+        if gadget.conn.closed and not evt.is_set():
             with self._lock:
                 gadget.pending_tools.pop(call_id, None)
             return {"ok": False, "status": 503, "error": "device_disconnected"}
@@ -586,6 +592,8 @@ class GadgetHub:
                 for evt, box in pending:
                     box.setdefault("error", "device_disconnected")
                     evt.set()
+                if self.realtime_bridge is not None:
+                    self.realtime_bridge.on_disconnect(gadget)
             conn.close()
 
     def _handle_binary(self, gadget: ConnectedGadget, payload: bytes) -> None:
@@ -604,6 +612,8 @@ class GadgetHub:
             reply_audio = self.audio_handler(gadget, audio_bytes)
             if reply_audio:
                 gadget.send_audio(reply_audio)
+        elif self.realtime_bridge is not None:
+            self.realtime_bridge.on_audio(gadget, audio_bytes)
 
     def _handle_text(self, gadget: ConnectedGadget, payload: bytes) -> None:
         try:
@@ -627,6 +637,8 @@ class GadgetHub:
             gadget.active_session_id = str(sid) if sid is not None else gadget.active_session_id
             gadget.active_turn_id = str(tid) if tid is not None else gadget.active_turn_id
             gadget.send_json(build_avatar_state("listening"))
+            if self.realtime_bridge is not None:
+                self.realtime_bridge.on_wake(gadget)
             return
 
         if msg_type == "barge_in":
@@ -635,6 +647,8 @@ class GadgetHub:
             tid = msg.get("turn_id") or gadget.active_turn_id
             reason = str(msg.get("reason", "user_speech"))
             gadget.barge_in_count += 1
+            if self.realtime_bridge is not None:
+                self.realtime_bridge.on_barge_in(gadget)
             gadget.send_json(build_tts_stop(session_id=sid, turn_id=tid, reason=reason))
             gadget.send_json(build_avatar_state("listening"))
             return

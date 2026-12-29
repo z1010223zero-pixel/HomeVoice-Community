@@ -8,15 +8,16 @@
 
 ---
 
-## 0. 当前基线快照（最新 `main` · 全部 Wave 1–3 与 GPT Stage 1–4 已合入）
+## 0. 当前基线快照（最新 `main` · 全部 Wave 1–6 与 GPT Stage 1–4 / Cloud QA 已合入）
 
 - **全仓验证全部通过（零警告、零隐私命中）**：
   - `python3 -X utf8 tools/check_privacy.py` → **`PASSED: 0 findings.`**
-  - `python3 -W error::ResourceWarning -X utf8 -m unittest discover -s tests -v` → **`67/67 OK`**
+  - `python3 -W error::ResourceWarning -X utf8 -m unittest discover -s tests -v` → **`78/78 OK`**
   - `python3 -X utf8 -m unittest discover -s clients/linux-gadget -v` → **`6 passed, 1 skipped`（可选 `websockets`）**
   - `python3 -X utf8 -m unittest discover -s bridges/xiaoai -v` → **`8/8 OK`**
   - `python3 -X utf8 tools/eval_benchmark.py` → **`132/134` 通过**（`power=28/28`、`temperature=12/12`、`brightness=10/10`、`kelvin=8/8`、`ir=8/8`、`correction=8/8`、`negative=24/24`、`repeat=8/8`；高频中文口令 **`66/66 = 100.00%`**；否定句误执行 / 疑问句写入 / 未配置房间写入 / 重复执行均为 **`0`**；仅 `question-110` 只读查询与 `unknown-122` 示例已有 `书房` 两项约定差异，均 `0` 写入）。
-- **诚实边界**：上述为**离线模拟与单元/本地 TCP 互通验证**；**真实家庭 HA、真实云端实时语音 API、旧安卓真机 APK 编译与长测、真实小爱音箱与 ESP32 硬件仍待实测验收**。
+- **Wave 4–6 新增能力**：原生 TLS 1.2+ HTTPS/WSS 监听与校验、多房间主动推送路由（`POST /v1/push`）、设备侧受控工具调用（`POST /v1/devices/<id>/tool`）、`/v1/open-xiaoai/ws` 流式适配、`GadgetRealtimeBridge`（`GadgetHub` ↔ `DoubaoRealtimeBrain` / `GeminiLiveBrain` 全双工音频重采样/641B 分帧/打断/零信任工具回调）、`HOMEVOICE_SCREEN_ALERT_DEVICE` 屏幕二次确认通道（`CompositeAlertSender`）以及 Web 控制台在线终端与主动推送面板。
+- **诚实边界**：上述为**离线模拟与单元/本地 TCP(TLS) 互通验证**；**真实家庭 HA、真实云端实时语音 API、旧安卓真机 APK 长测（仅完成云端虚拟机短测，见 [`CLOUD_QA.md`](../clients/android-gadget/CLOUD_QA.md)）、真实小爱音箱与 ESP32 硬件仍待实测验收**。
 
 ---
 

@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .alerts import build_alert_sender_from_env
+from .alerts import CompositeAlertSender, build_alert_sender_from_env
+from .brains.base import BrainMode
 from .brains.registry import create_brain, list_supported_brains
 from .env_loader import load_dotenv_file
 from .executors import DeviceExecutor, HomeAssistantExecutor, MockHomeExecutor
-from .gadget_hub import GadgetHub
+from .gadget_hub import GadgetHub, GadgetRealtimeBridge
 from .gadget_hub.open_xiaoai_adapter import handle_open_xiaoai_connection
 from .gadget_hub.ws_transport import WebSocketConnection, WebSocketProtocolError, compute_accept_key, parse_upgrade_headers
 from .gadget_hub.xiaozhi_adapter import handle_xiaozhi_connection
@@ -79,6 +80,10 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
   </header>
 
   <section class="card">
+    <div class="row" style="align-items:center;margin-bottom:10px">
+      <input id="apiToken" type="password" placeholder="可选 Bearer Token（仅内存持有，不持久化）" style="flex:1;background:#09101d;border:1px solid var(--line);border-radius:10px;color:var(--text);padding:8px 10px;font-size:13px" autocomplete="off">
+      <button onclick="refreshHealth()">刷新状态</button>
+    </div>
     <div class="chips">
       <button onclick="sendText('打开客厅灯')">打开客厅灯 (本地快路径)</button>
       <button onclick="sendText('客厅灯亮度调到50%')">亮度调到 50% (大脑工具)</button>
@@ -114,23 +119,144 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
       <div id="audit" class="audit"></div>
     </section>
   </div>
+
+  <section class="card">
+    <div class="sub" style="margin-bottom:8px;display:flex;justify-content:space-between;align-items:center">
+      <span>在线 Gadget 与主动推送</span>
+      <span id="gadgetCount">0 台在线</span>
+    </div>
+    <div id="gadgets" class="feed" style="margin-bottom:10px"></div>
+    <div class="row" style="flex-wrap:wrap">
+      <input id="pushTarget" type="text" placeholder="room / device_id（留空按 last_active）" style="max-width:220px">
+      <input id="pushAgent" type="text" value="console" placeholder="source_agent" style="max-width:140px">
+      <input id="pushText" type="text" placeholder="输入主动播报内容...">
+      <button class="primary" onclick="sendPush()">发送推送</button>
+    </div>
+  </section>
 </div>
 <script>
 let pendingConfirm = null;
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const tok = (document.getElementById('apiToken').value || '').trim();
+  if (tok) h['Authorization'] = 'Bearer ' + tok;
+  return h;
+}
+function clearNode(el) {
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
 async function refreshHealth() {
   const r = await fetch('/health'); const d = await r.json();
-  document.getElementById('statusText').textContent = `brain=${d.brain} · exec=${d.executor} · audit=${d.audit_valid?'OK':'BROKEN'}(${d.audit_count})`;
+  document.getElementById('statusText').textContent = `brain=${d.brain} · exec=${d.executor} · gadgets=${d.gadgets_online ?? 0} · audit=${d.audit_valid?'OK':'BROKEN'}(${d.audit_count})`;
   document.getElementById('dot').style.background = d.audit_valid ? '#22c55e' : '#ef4444';
-  const a = await fetch('/v1/audit/recent?limit=12'); const ad = await a.json();
-  document.getElementById('chainBadge').textContent = ad.chain_valid ? `CHAIN VALID (${ad.count})` : 'CHAIN INVALID';
-  document.getElementById('audit').textContent = ad.entries.slice().reverse().map(e =>
-    `[${e.tier}] ${e.outcome} · ${e.actor} · ${e.action} · ${e.reason}`
-  ).join('\n') || '暂无审计记录';
+  const a = await fetch('/v1/audit/recent?limit=12', { headers: authHeaders() });
+  if (a.ok) {
+    const ad = await a.json();
+    document.getElementById('chainBadge').textContent = ad.chain_valid ? `CHAIN VALID (${ad.count})` : 'CHAIN INVALID';
+    document.getElementById('audit').textContent = ad.entries.slice().reverse().map(e =>
+      `[${e.tier}] ${e.outcome} · ${e.actor} · ${e.action} · ${e.reason}`
+    ).join('\n') || '暂无审计记录';
+  } else {
+    document.getElementById('chainBadge').textContent = `AUTH ${a.status}`;
+    document.getElementById('audit').textContent = '需要有效 Bearer Token 查看审计记录';
+  }
+  await refreshGadgets();
+}
+async function refreshGadgets() {
+  const box = document.getElementById('gadgets');
+  const countEl = document.getElementById('gadgetCount');
+  const r = await fetch('/v1/gadgets', { headers: authHeaders() });
+  clearNode(box);
+  if (!r.ok) {
+    countEl.textContent = `AUTH ${r.status}`;
+    const empty = document.createElement('div');
+    empty.className = 'sub';
+    empty.textContent = '需要有效 Bearer Token 查看在线 Gadget';
+    box.appendChild(empty);
+    return;
+  }
+  const d = await r.json();
+  const list = d.devices || [];
+  countEl.textContent = `${list.length} 台在线`;
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'sub';
+    empty.textContent = '暂无在线终端';
+    box.appendChild(empty);
+    return;
+  }
+  for (const g of list) {
+    const item = document.createElement('div');
+    item.className = 'msg';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const left = document.createElement('span');
+    left.textContent = `${g.device_id} · ${g.device_type} · room=${g.room}`;
+    const right = document.createElement('span');
+    right.className = 'tag ' + (g.dnd_active ? 'confirm' : 'local');
+    right.textContent = g.dnd_active ? 'DND 开启' : 'DND 关闭';
+    meta.appendChild(left);
+    meta.appendChild(right);
+    const info = document.createElement('div');
+    info.style.display = 'flex';
+    info.style.justifyContent = 'space-between';
+    info.style.alignItems = 'center';
+    info.style.gap = '8px';
+    const stats = document.createElement('span');
+    stats.textContent = `上行帧=${g.uplink_audio_frames ?? 0} · 打断=${g.barge_in_count ?? 0}`;
+    const toggle = document.createElement('button');
+    toggle.textContent = g.dnd_active ? '关闭免打扰' : '开启免打扰';
+    toggle.onclick = async () => {
+      await fetch('/v1/devices/' + encodeURIComponent(g.device_id) + '/dnd', {
+        method: 'POST',
+        headers: authHeaders({'Content-Type': 'application/json'}),
+        body: JSON.stringify({ dnd_active: !g.dnd_active })
+      });
+      await refreshGadgets();
+    };
+    info.appendChild(stats);
+    info.appendChild(toggle);
+    item.appendChild(meta);
+    item.appendChild(info);
+    box.appendChild(item);
+  }
+}
+async function sendPush() {
+  const target = (document.getElementById('pushTarget').value || '').trim();
+  const agent = (document.getElementById('pushAgent').value || '').trim() || 'console';
+  const text = (document.getElementById('pushText').value || '').trim();
+  if (!text) return;
+  const payload = { source_agent: agent, speak_text: text, respect_dnd: true };
+  if (target) {
+    if (target.includes('-') || target.includes('_')) payload.device_id = target;
+    else payload.room = target;
+  }
+  const r = await fetch('/v1/push', {
+    method: 'POST',
+    headers: authHeaders({'Content-Type': 'application/json'}),
+    body: JSON.stringify(payload)
+  });
+  const d = await r.json();
+  addMsg('主动推送', `${r.status} · ${d.device_id || d.error || ''}`, r.ok ? 'local' : 'block', JSON.stringify(d));
+  document.getElementById('pushText').value = '';
+  refreshHealth();
 }
 function addMsg(title, badge, cls, body) {
   const el = document.createElement('div');
   el.className = 'msg';
-  el.innerHTML = `<div class="meta"><span>${title}</span><span class="tag ${cls}">${badge}</span></div><div>${body}</div>`;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const t = document.createElement('span');
+  t.textContent = title;
+  const b = document.createElement('span');
+  b.className = 'tag ' + cls;
+  b.textContent = badge;
+  meta.appendChild(t);
+  meta.appendChild(b);
+  const content = document.createElement('div');
+  content.textContent = body;
+  el.appendChild(meta);
+  el.appendChild(content);
   document.getElementById('feed').prepend(el);
 }
 function showConfirm(res) {
@@ -142,7 +268,7 @@ function showConfirm(res) {
 async function resolveConfirm(approve) {
   if (!pendingConfirm) return;
   const r = await fetch('/v1/confirm/' + pendingConfirm.confirm_id, {
-    method: 'POST', headers: {'Content-Type':'application/json'},
+    method: 'POST', headers: authHeaders({'Content-Type':'application/json'}),
     body: JSON.stringify({ approve, code: pendingConfirm.code || '' })
   });
   const d = await r.json();
@@ -158,7 +284,7 @@ async function sendInput() {
 }
 async function sendText(text) {
   const r = await fetch('/v1/chat', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
+    method: 'POST', headers: authHeaders({'Content-Type':'application/json'}),
     body: JSON.stringify({ text })
   });
   const d = await r.json();
@@ -273,12 +399,13 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         if self.tls_context is not None:
             prev_timeout = request.gettimeout()
+            tls_sock: Any = None
             try:
                 request.settimeout(5.0)
                 tls_sock = self.tls_context.wrap_socket(request, server_side=True)
                 tls_sock.settimeout(prev_timeout)
             except (ssl.SSLError, OSError):
-                self.shutdown_request(request)
+                self.shutdown_request(tls_sock if tls_sock is not None else request)
                 return
             super().process_request_thread(tls_sock, client_address)
             return
@@ -305,6 +432,7 @@ def create_server(
     gadget_hub: GadgetHub | None = None,
     tls_cert: Path | None = None,
     tls_key: Path | None = None,
+    screen_alert_device: str = "",
 ) -> ThreadingHTTPServer:
     validate_gateway_security(
         executor_name=executor_name,
@@ -314,7 +442,27 @@ def create_server(
         allow_unauthenticated_mock_demo=allow_unauthenticated_mock_demo,
     )
     tls_context = build_tls_context(tls_cert, tls_key)
-    hub = gadget_hub or GadgetHub(orchestrator, urgent_push_agents=_urgent_agents_from_env())
+    if gadget_hub is not None:
+        hub = gadget_hub
+    else:
+        bridge = None
+        if (
+            getattr(orchestrator.brain, "mode", None) == BrainMode.REALTIME_DUPLEX
+            and os.getenv("HOMEVOICE_GADGET_BRIDGE", "auto").strip().lower() != "off"
+        ):
+            bridge = GadgetRealtimeBridge(orchestrator)
+        hub = GadgetHub(
+            orchestrator,
+            urgent_push_agents=_urgent_agents_from_env(),
+            realtime_bridge=bridge,
+        )
+    target_screen_device = screen_alert_device.strip()
+    if target_screen_device:
+        screen_sender = hub.build_screen_alert_sender(target_screen_device)
+        if orchestrator.alert_sender is not None:
+            orchestrator.alert_sender = CompositeAlertSender([orchestrator.alert_sender, screen_sender])
+        else:
+            orchestrator.alert_sender = screen_sender
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -346,6 +494,8 @@ def create_server(
                     "audit_valid": valid,
                     "audit_count": count,
                     "brains_available": [b["provider"] for b in list_supported_brains()],
+                    "gadgets_online": len(hub.list_devices()),
+                    "realtime_bridge": hub.realtime_bridge is not None,
                 })
                 return
             if parsed.path == "/v1/gadget/ws":
@@ -693,6 +843,11 @@ def main() -> None:
     )
     parser.add_argument("--tls-cert", default=os.getenv("HOMEVOICE_TLS_CERT", ""), help="PEM certificate path for HTTPS/WSS")
     parser.add_argument("--tls-key", default=os.getenv("HOMEVOICE_TLS_KEY", ""), help="PEM private key path for HTTPS/WSS")
+    parser.add_argument(
+        "--screen-alert-device",
+        default=os.getenv("HOMEVOICE_SCREEN_ALERT_DEVICE", ""),
+        help="Online screen-equipped gadget device_id for Tier-2 confirmation cards",
+    )
     args = parser.parse_args()
 
     tls_cert = Path(args.tls_cert) if str(args.tls_cert).strip() else None
@@ -713,6 +868,7 @@ def main() -> None:
         allow_unauthenticated_mock_demo=args.allow_unauthenticated_mock_demo,
         tls_cert=tls_cert,
         tls_key=tls_key,
+        screen_alert_device=args.screen_alert_device,
     )
     scheme = "https" if tls_cert and tls_key else "http"
     print(

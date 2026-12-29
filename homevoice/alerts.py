@@ -123,6 +123,25 @@ class TelegramAlertSender:
             return False
 
 
+class CompositeAlertSender:
+    """Try multiple AlertSenders; returns True iff at least one sender succeeds (fail-closed)."""
+
+    def __init__(self, senders: list[Callable[[dict[str, Any]], bool]]) -> None:
+        self._senders = list(senders)
+
+    def __call__(self, alert_payload: dict[str, Any]) -> bool:
+        if not self._senders:
+            return False
+        delivered = False
+        for sender in self._senders:
+            try:
+                if sender(alert_payload):
+                    delivered = True
+            except Exception:
+                continue
+        return delivered
+
+
 def build_alert_sender_from_env() -> Callable[[dict[str, Any]], bool] | None:
     """Build a confirmation alert sender from environment variables, or None if unconfigured."""
     webhook_url = os.getenv("HOMEVOICE_ALERT_WEBHOOK_URL", "").strip()

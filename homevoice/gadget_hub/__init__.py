@@ -1,6 +1,7 @@
 """HomeVoice Gadget Hub: zero-dependency RFC 6455 WebSocket hub for Gadget Wire Protocol v0.1."""
 
 from .hub import ConnectedGadget, GadgetHub
+from .realtime_bridge import GadgetRealtimeBridge, pcm_frame_bytes, resample_pcm16_mono
 from .protocol import (
     AUDIO_PREFIX_DOWNLINK,
     AUDIO_PREFIX_UPLINK,
@@ -22,6 +23,7 @@ __all__ = [
     "GadgetCapabilities",
     "GadgetHello",
     "GadgetHub",
+    "GadgetRealtimeBridge",
     "PROTOCOL_VERSION",
     "ProactivePushRequest",
     "WebSocketConnection",
@@ -30,4 +32,6 @@ __all__ = [
     "connect_websocket",
     "decode_audio_frame",
     "encode_audio_frame",
+    "pcm_frame_bytes",
+    "resample_pcm16_mono",
 ]
