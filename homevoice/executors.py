@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from typing import Any, Protocol
 
 from .security import DeviceSpec
@@ -15,6 +17,94 @@ class DeviceExecutor(Protocol):
     def list_devices(self) -> list[dict[str, Any]]: ...
     def get_state(self, entity_id: str) -> dict[str, Any] | None: ...
     def execute(self, entity_id: str, service: str, params: dict[str, Any]) -> dict[str, Any]: ...
+
+
+_IO_ERRORS = (RuntimeError, OSError, HTTPException, ValueError)
+_ACTIVE_HVAC = {"cool", "heat", "heat_cool", "auto", "dry", "fan_only"}
+_FIELDS = {
+    "turn_on": {"brightness_pct", "kelvin"},
+    "turn_off": set(),
+    "set_temperature": {"temperature"},
+    "send_command": {"command"},
+}
+
+
+def _result(entity_id, service, dispatched, verification, state=None, error=None):
+    result = {
+        "entity_id": entity_id, "service": service,
+        "dispatched": dispatched, "verification": verification,
+        "ok": dispatched and verification == "verified",
+        "state": state, "readback": state,
+    }
+    if error:
+        result["error"] = error
+    return result
+
+
+def _number(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def _valid(service, params):
+    if service not in _FIELDS:
+        return False
+    if params.keys() - {"entity_id", "service"} - _FIELDS[service]:
+        return False
+    if service == "set_temperature":
+        return _number(params.get("temperature"))
+    if service == "send_command":
+        command = params.get("command")
+        return isinstance(command, str) and bool(command.strip())
+    if "brightness_pct" in params and not (
+        _number(params["brightness_pct"]) and 1 <= params["brightness_pct"] <= 100
+    ):
+        return False
+    return "kelvin" not in params or (_number(params["kelvin"]) and params["kelvin"] > 0)
+
+
+def _verify(entity_id, service, params, snapshot):
+    if not isinstance(snapshot, dict) or snapshot.get("entity_id", entity_id) != entity_id:
+        return "readback_failed"
+    state = snapshot.get("state")
+    if not isinstance(state, str) or not state.strip() or state in ("unknown", "unavailable"):
+        return "readback_failed"
+    if service == "turn_off":
+        return "verified" if state == "off" else "mismatch"
+    if service == "turn_on":
+        expected = _ACTIVE_HVAC if entity_id.startswith("climate.") else {"on"}
+        if state not in expected:
+            return "mismatch"
+    attrs = snapshot.get("attributes", {})
+    for key in sorted(_FIELDS[service]):
+        if key not in params:
+            continue
+        if not isinstance(attrs, dict):
+            return "readback_failed"
+        target = params[key]
+        if key == "brightness_pct" and "brightness" in attrs:
+            actual = attrs["brightness"]
+            # HA exposes brightness in 0..255. Allow only quantization of one step.
+            if not _number(actual) or not 0 <= actual <= 255:
+                return "readback_failed"
+            if actual not in (math.floor(target * 255 / 100), math.ceil(target * 255 / 100)):
+                return "mismatch"
+        else:
+            actual = attrs.get("color_temp_kelvin", attrs.get(key)) if key == "kelvin" else attrs.get(key)
+            if not _number(actual):
+                return "readback_failed"
+            if actual != target:
+                return "mismatch"
+    return "verified"
+
+
+def _checked(entity_id, service, params, snapshot):
+    verification = _verify(entity_id, service, params, snapshot)
+    state = snapshot.get("state") if verification != "readback_failed" else None
+    error = {
+        "mismatch": "状态未按预期变化，请检查设备",
+        "readback_failed": "已送达但无法确认状态",
+    }.get(verification)
+    return _result(entity_id, service, True, verification, state, error)
 
 
 class MockHomeExecutor:
@@ -72,8 +162,10 @@ class MockHomeExecutor:
         with self._lock:
             snapshot = self._states.get(entity_id)
             if snapshot is None:
-                return {"ok": False, "entity_id": entity_id, "error": "device_not_found"}
+                return _result(entity_id, service, False, "unverifiable", error="device_not_found")
 
+            if not _valid(service, params):
+                return _result(entity_id, service, False, "unverifiable", error="invalid_command")
             attrs = snapshot["attributes"]
             if service == "turn_on":
                 snapshot["state"] = "cool" if entity_id.startswith("climate.") else "on"
@@ -91,18 +183,13 @@ class MockHomeExecutor:
                 attrs["last_command"] = cmd
                 if cmd in {"power", "turn_on"}:
                     snapshot["state"] = "on" if snapshot["state"] == "off" else "off"
-            else:
-                return {"ok": False, "entity_id": entity_id, "error": f"unsupported_service:{service}"}
 
             self.write_count += 1
-            return {
-                "ok": True,
-                "entity_id": entity_id,
-                "service": service,
-                "state": snapshot["state"],
-                "attributes": dict(attrs),
-                "readback": snapshot["state"],
-            }
+            if service == "send_command":
+                return _result(entity_id, service, True, "unverifiable", error="红外指令已送达，无法回读")
+            result = _checked(entity_id, service, params, snapshot)
+            result["attributes"] = dict(attrs)
+            return result
 
 
 class HomeAssistantExecutor:
@@ -169,24 +256,22 @@ class HomeAssistantExecutor:
 
     def execute(self, entity_id: str, service: str, params: dict[str, Any]) -> dict[str, Any]:
         domain = entity_id.split(".", 1)[0]
-        payload: dict[str, Any] = {"entity_id": entity_id}
-        for key in ("temperature", "brightness_pct", "kelvin", "command"):
+        if not _valid(service, params):
+            return _result(entity_id, service, False, "unverifiable", error="invalid_command")
+        fields = _FIELDS[service]
+        payload = {"entity_id": entity_id}
+        for key in fields:
             if key in params:
-                payload[key] = params[key]
-        self._request("POST", f"/api/services/{domain}/{service}", payload)
-
-        readback = None
+                payload["color_temp_kelvin" if key == "kelvin" else key] = params[key]
         try:
-            state_obj = self._request("GET", f"/api/states/{entity_id}", timeout=0.5)
-            if isinstance(state_obj, dict):
-                readback = state_obj.get("state")
-        except RuntimeError:
-            readback = None
-
-        return {
-            "ok": True,
-            "entity_id": entity_id,
-            "service": service,
-            "state": readback,
-            "readback": readback,
-        }
+            self._request("POST", f"/api/services/{domain}/{service}", payload)
+        except _IO_ERRORS:
+            # Lack of acknowledgement does not mean it is safe to retry a write.
+            return _result(entity_id, service, False, "unverifiable", error="未确认送达，请核查设备")
+        if service == "send_command":
+            return _result(entity_id, service, True, "unverifiable", error="红外指令已送达，无法回读")
+        try:
+            snapshot = self._request("GET", f"/api/states/{entity_id}", timeout=0.5)
+        except _IO_ERRORS:
+            snapshot = None
+        return _checked(entity_id, service, params, snapshot)
