@@ -23,7 +23,7 @@ _GUARD_QUESTION = re.compile(
     r"吗|么|呢|能否|是否|可以吗|行吗|好吗|行不行|好不好|能不能|可不可以|要不要|是不是|如何|好么|行么|多少度|[?？]"
 )
 _GUARD_MULTI_OR_COND = re.compile(
-    r"如果|要是|假如|等到|以后|之后|然后|同时|并且|以及|或者|还是|顺便|先.{0,12}再|再"
+    r"如果|要是|假如|等到|以后|之后|明天|后天|今晚|明早|然后|同时|并且|以及|或者|还是|顺便|先.{0,12}再|再"
 )
 _CHAT_MASK = re.compile(r"开心|开个?玩笑|开始|开会|开车|关于|关系|关心|玄关|开着|关着|开了吗|关了吗")
 _CONTROL_INTENT = re.compile(
@@ -63,7 +63,7 @@ def _has_control_intent(text: str, aliases: dict[str, list[str]]) -> bool:
     if _CONTROL_INTENT.search(masked):
         return True
     if any(alias in masked for alias in aliases if len(alias) >= 2):
-        return bool(re.search(r"调|设|改|按|点|切换|发射", masked))
+        return bool(re.search(r"调|设|改|按|点|切换|发射", masked.replace("空调", "")))
     return False
 
 
@@ -104,7 +104,8 @@ def guard_control_intent(
 
     # 4. Only allow read-only status queries through when they carry no mutation verb/target,
     #    no negation (checked above), and no unconfigured room (checked above).
-    if _READ_ONLY_QUERY.search(cleaned) and not _CONTROL_MUTATION.search(cleaned):
+    #    Mask "空调" so bare "调" does not falsely block read-only AC status queries.
+    if _READ_ONLY_QUERY.search(cleaned) and not _CONTROL_MUTATION.search(cleaned.replace("空调", "")):
         return "pass", None
 
     # 5. Tentative/interrogative phrasing with control intent asks for clarification.

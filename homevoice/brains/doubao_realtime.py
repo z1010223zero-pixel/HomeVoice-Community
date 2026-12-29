@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import os
 import struct
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 
@@ -32,6 +34,41 @@ EVENT_FINISH_CONNECTION = 2
 EVENT_START_SESSION = 100
 EVENT_FINISH_SESSION = 102
 EVENT_TASK_REQUEST = 200
+EVENT_TOOL_RESULT = 201
+EVENT_CHAT_TTS_CANCEL = 359
+
+
+def encode_tool_result_frame(
+    call_id: str,
+    result: dict[str, Any],
+    *,
+    session_id: str,
+) -> bytes:
+    """Encode a structured tool result frame back to the Doubao Realtime session."""
+    body = json.dumps({"call_id": call_id, "result": result}, ensure_ascii=False).encode("utf-8")
+    return encode_realtime_frame(EVENT_TOOL_RESULT, body, session_id=session_id)
+
+
+def _extract_realtime_tool_calls(decoded: dict[str, Any]) -> list[ToolCall]:
+    payload = decoded.get("payload")
+    if not isinstance(payload, dict):
+        return []
+    raw_calls = payload.get("tool_calls") or []
+    calls: list[ToolCall] = []
+    for raw in raw_calls:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "")
+        if not name:
+            continue
+        args = raw.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        calls.append(ToolCall(call_id=str(raw.get("call_id") or raw.get("id") or ""), name=name, arguments=dict(args or {})))
+    return calls
 
 
 @dataclass(frozen=True)
@@ -192,31 +229,103 @@ class DoubaoRealtimeBrain:
         session_id: str,
         connect_id: str,
         tools: list[dict[str, Any]] | None = None,
+        barge_in_event: asyncio.Event | None = None,
+        tool_runner: Callable[[ToolCall], dict[str, Any]] | None = None,
+        connector: Callable[..., Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Stream 16kHz PCM16 frames to Doubao Realtime and yield decoded server frames."""
-        if not self.config.app_id or not self.config.access_token:
-            raise RuntimeError(
-                "缺少 VOLC_APP_ID / VOLC_ACCESS_TOKEN，请在 .env 中配置火山引擎实时语音凭证。"
-            )
-        try:
-            import websockets  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "实时双工模式需要安装可选依赖: pip install websockets"
-            ) from exc
+        """Full-duplex concurrent stream to Doubao Realtime with barge-in and tool callbacks."""
+        if connector is None:
+            if not self.config.app_id or not self.config.access_token:
+                raise RuntimeError(
+                    "缺少 VOLC_APP_ID / VOLC_ACCESS_TOKEN，请在 .env 中配置火山引擎实时语音凭证。"
+                )
+            try:
+                import websockets  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "实时双工模式需要安装可选依赖: pip install websockets"
+                ) from exc
+            headers = self.build_auth_headers(connect_id)
 
-        headers = self.build_auth_headers(connect_id)
-        async with websockets.connect(self.config.url, additional_headers=headers) as ws:
+            @asynccontextmanager
+            async def _open_ws() -> AsyncIterator[Any]:
+                async with websockets.connect(self.config.url, additional_headers=headers) as ws_conn:
+                    yield ws_conn
+
+            ctx = _open_ws()
+        else:
+            ctx = connector(self.config.url, self.build_auth_headers(connect_id))
+
+        out_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        done_sending = asyncio.Event()
+
+        async with ctx as ws:
             await ws.send(encode_realtime_frame(EVENT_START_CONNECTION, b"{}"))
             start_body = json.dumps(self.build_start_session_payload(tools), ensure_ascii=False).encode("utf-8")
             await ws.send(encode_realtime_frame(EVENT_START_SESSION, start_body, session_id=session_id))
-            async for chunk in audio_chunks:
-                await ws.send(encode_realtime_frame(EVENT_TASK_REQUEST, chunk, session_id=session_id, is_audio=True))
-                raw = await ws.recv()
-                if isinstance(raw, bytes):
-                    yield decode_realtime_frame(raw)
-            await ws.send(encode_realtime_frame(EVENT_FINISH_SESSION, b"{}", session_id=session_id))
-            await ws.send(encode_realtime_frame(EVENT_FINISH_CONNECTION, b"{}"))
+
+            async def _barge_in_watcher() -> None:
+                if barge_in_event is None:
+                    return
+                while not done_sending.is_set():
+                    try:
+                        await asyncio.wait_for(barge_in_event.wait(), timeout=0.05)
+                    except asyncio.TimeoutError:
+                        continue
+                    barge_in_event.clear()
+                    await ws.send(
+                        encode_realtime_frame(
+                            EVENT_CHAT_TTS_CANCEL,
+                            json.dumps({"reason": "barge_in"}).encode("utf-8"),
+                            session_id=session_id,
+                        )
+                    )
+                    await out_queue.put({"type": "barge_in_sent", "session_id": session_id})
+
+            async def _sender() -> None:
+                try:
+                    async for chunk in audio_chunks:
+                        await ws.send(
+                            encode_realtime_frame(EVENT_TASK_REQUEST, chunk, session_id=session_id, is_audio=True)
+                        )
+                finally:
+                    done_sending.set()
+                    await ws.send(encode_realtime_frame(EVENT_FINISH_SESSION, b"{}", session_id=session_id))
+                    await ws.send(encode_realtime_frame(EVENT_FINISH_CONNECTION, b"{}"))
+
+            async def _receiver() -> None:
+                try:
+                    while True:
+                        raw = await ws.recv()
+                        if raw is None:
+                            break
+                        if isinstance(raw, bytes):
+                            decoded = decode_realtime_frame(raw)
+                            await out_queue.put(decoded)
+                            if tool_runner is not None:
+                                for call in _extract_realtime_tool_calls(decoded):
+                                    res = await asyncio.to_thread(tool_runner, call)
+                                    await ws.send(encode_tool_result_frame(call.call_id, res, session_id=session_id))
+                except (StopAsyncIteration, EOFError):
+                    pass
+                finally:
+                    await out_queue.put(None)
+
+            sender_task = asyncio.create_task(_sender())
+            receiver_task = asyncio.create_task(_receiver())
+            barge_task = asyncio.create_task(_barge_in_watcher())
+            try:
+                while True:
+                    item = await out_queue.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                done_sending.set()
+                for task in (barge_task, sender_task, receiver_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(barge_task, sender_task, receiver_task, return_exceptions=True)
 
     def chat(
         self,

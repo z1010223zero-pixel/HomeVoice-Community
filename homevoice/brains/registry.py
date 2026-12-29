@@ -24,12 +24,12 @@ def list_supported_brains() -> list[dict[str, str]]:
     items.append({
         "provider": "doubao-realtime",
         "mode": "realtime_duplex",
-        "description": "Volcengine Doubao full-duplex WebSocket voice protocol skeleton",
+        "description": "Volcengine Doubao full-duplex WebSocket adapter",
     })
     items.append({
         "provider": "gemini-live",
         "mode": "realtime_duplex",
-        "description": "Gemini Live BidiGenerateContent skeleton (tool-isolated by default)",
+        "description": "Gemini Live full-duplex WebSocket adapter (tool-isolated by default)",
     })
     return items
 
