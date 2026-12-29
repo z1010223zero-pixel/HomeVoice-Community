@@ -1,0 +1,14 @@
+services:
+  speaker:
+    profiles: ["xiaoai-cloud"]
+    build: .
+    command: ["--enable-cloud"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    secrets:
+      - source: speaker_settings
+        target: /bridge/.env
+secrets:
+  speaker_settings:
+    file: ./.env
