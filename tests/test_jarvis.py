@@ -90,6 +90,9 @@ class JarvisOrchestratorTests(unittest.TestCase):
             ("明天把客厅灯亮度调到50%", "clarify"),
             ("别开着客厅灯", "reject"),
             ("不要关着空调", "reject"),
+            ("客厅灯没关掉", "reject"),
+            ("客厅灯没关闭", "reject"),
+            ("客厅灯没关上", "reject"),
         ]
         rogue_exec = MockHomeExecutor(self.config.devices)
         rogue_jarvis = JarvisOrchestrator(self.config, rogue_exec, _RogueBrain())
@@ -118,6 +121,14 @@ class JarvisOrchestratorTests(unittest.TestCase):
                 ans = self.jarvis.handle_text(q)
                 self.assertEqual(ans["route"], "brain")
                 self.assertEqual(self.executor.write_count, 0)
+
+        # Chinese 100% brightness and hundreds kelvin parsing regressions.
+        pct100 = self.jarvis.handle_text("客厅灯亮度调到百分之一百")
+        self.assertEqual(pct100["route"], "brain")
+        self.assertEqual(self.executor.get_state("light.living_room_main")["attributes"]["brightness_pct"], 100)
+        k2700 = self.jarvis.handle_text("客厅灯色温调到两千七百开尔文")
+        self.assertEqual(k2700["route"], "brain")
+        self.assertEqual(self.executor.get_state("light.living_room_main")["attributes"]["kelvin"], 2700)
 
     def test_slow_brain_safe_control_and_tier_x_block(self):
         bright = self.jarvis.handle_text("客厅灯亮度调到50%")

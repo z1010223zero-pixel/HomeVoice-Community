@@ -18,7 +18,9 @@ from .env_loader import load_dotenv_file
 from .executors import DeviceExecutor, HomeAssistantExecutor, MockHomeExecutor
 from .gadget_hub import GadgetHub
 from .gadget_hub.ws_transport import WebSocketConnection, WebSocketProtocolError, compute_accept_key, parse_upgrade_headers
+from .gadget_hub.xiaozhi_adapter import handle_xiaozhi_connection
 from .jarvis import JarvisOrchestrator, TurnConflictError
+from .openai_endpoint import build_chat_completion_response, build_models_response, extract_user_text, iter_sse_chunks
 from .security import JarvisConfig, load_jarvis_config
 
 _CONSOLE_HTML = r"""<!DOCTYPE html>
@@ -329,6 +331,39 @@ def create_server(
                 hub.handle_connection(ws_conn)
                 self.close_connection = True
                 return
+            if parsed.path == "/v1/xiaozhi/ws":
+                if not self._authorized():
+                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
+                try:
+                    sec_key = parse_upgrade_headers(self.headers)
+                except WebSocketProtocolError as exc:
+                    _send_json(self, 400, {"ok": False, "error": str(exc)})
+                    return
+                accept_key = compute_accept_key(sec_key)
+                self.protocol_version = "HTTP/1.1"
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept_key)
+                self.end_headers()
+                self.wfile.flush()
+                ws_conn = WebSocketConnection(
+                    self.connection,
+                    rfile=self.rfile,
+                    require_masked=True,
+                    mask_outgoing=False,
+                )
+                handle_xiaozhi_connection(hub, ws_conn, self.headers)
+                self.close_connection = True
+                return
+            if parsed.path == "/v1/models":
+                if not self._authorized():
+                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
+                providers = [b["provider"] for b in list_supported_brains()]
+                _send_json(self, 200, build_models_response(providers))
+                return
             if parsed.path == "/v1/gadgets":
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
@@ -363,7 +398,7 @@ def create_server(
                 parsed.path.endswith("/push") or parsed.path.endswith("/dnd")
             )
             if (
-                parsed.path in ("/v1/chat", "/v1/action")
+                parsed.path in ("/v1/chat", "/v1/chat/completions", "/v1/action")
                 or parsed.path.startswith("/v1/confirm/")
                 or is_device_route
             ):
@@ -394,6 +429,76 @@ def create_server(
                     res = hub.set_dnd(device_id, body.get("dnd_active"))
                     _send_json(self, int(res.get("status", 200)), res)
                     return
+
+            if parsed.path == "/v1/chat/completions":
+                model = str(body.get("model") or "homevoice-jarvis")
+                stream = body.get("stream", False)
+                if type(stream) is not bool:
+                    _send_json(self, 400, {"ok": False, "error": "stream must be boolean"})
+                    return
+                uncertain = body.get("uncertain", False)
+                if type(uncertain) is not bool:
+                    _send_json(self, 400, {"ok": False, "error": "uncertain must be boolean"})
+                    return
+                session_id = (
+                    body["session_id"]
+                    if "session_id" in body and body["session_id"] is not None
+                    else self.headers.get("X-HomeVoice-Session-Id")
+                )
+                turn_id = (
+                    body["turn_id"]
+                    if "turn_id" in body and body["turn_id"] is not None
+                    else self.headers.get("X-HomeVoice-Turn-Id")
+                )
+                if session_id is not None and not isinstance(session_id, str):
+                    _send_json(self, 400, {"ok": False, "error": "session_id must be a string"})
+                    return
+                if turn_id is not None and not isinstance(turn_id, str):
+                    _send_json(self, 400, {"ok": False, "error": "turn_id must be a string"})
+                    return
+                try:
+                    user_text = extract_user_text(body.get("messages"))
+                except ValueError as exc:
+                    _send_json(self, 400, {"ok": False, "error": str(exc)})
+                    return
+                try:
+                    result = orchestrator.handle_text(
+                        user_text,
+                        actor="openai-compat",
+                        uncertain=uncertain,
+                        session_id=session_id,
+                        turn_id=turn_id,
+                    )
+                except TurnConflictError as exc:
+                    _send_json(self, 409, {"ok": False, "error": "turn_id_conflict", "reason": str(exc)})
+                    return
+                except ValueError as exc:
+                    _send_json(self, 400, {"ok": False, "error": str(exc)})
+                    return
+                completion_id = f"chatcmpl-{secrets.token_hex(6)}"
+                reply = str(result.get("reply", ""))
+                if stream:
+                    chunks = iter_sse_chunks(model=model, reply=reply, completion_id=completion_id)
+                    body_bytes = b"".join(chunks)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+                    return
+                meta = {
+                    "route": result.get("route"),
+                    "path": result.get("path"),
+                    "brain_calls": result.get("brain_calls"),
+                    "replayed": bool(result.get("replayed", False)),
+                }
+                _send_json(
+                    self,
+                    200,
+                    build_chat_completion_response(model=model, reply=reply, completion_id=completion_id, meta=meta),
+                )
+                return
 
             if parsed.path == "/v1/chat":
                 text = body.get("text", "")

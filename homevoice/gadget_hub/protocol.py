@@ -193,14 +193,23 @@ def parse_push_request(body: dict[str, Any], *, default_push_id: str) -> Proacti
     )
 
 
-def build_welcome(*, session_timeout_s: int, dnd_active: bool, accepted_codec: str) -> dict[str, Any]:
-    return {
+def build_welcome(
+    *,
+    session_timeout_s: int,
+    dnd_active: bool,
+    accepted_codec: str,
+    urgent_sources: list[str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "v": PROTOCOL_VERSION,
         "type": "welcome",
         "session_timeout_s": session_timeout_s,
         "dnd_active": bool(dnd_active),
         "accepted_codec": accepted_codec,
     }
+    if urgent_sources is not None:
+        payload["urgent_sources"] = list(urgent_sources)
+    return payload
 
 
 def build_avatar_state(state: str, *, emotion: str = "neutral") -> dict[str, Any]:
@@ -231,6 +240,7 @@ def build_ui_card(
     title: str,
     body: str,
     ttl_s: int = 60,
+    confirm_id: str | None = None,
     actions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -242,6 +252,8 @@ def build_ui_card(
         "body": body,
         "ttl_s": int(ttl_s),
     }
+    if confirm_id is not None:
+        payload["confirm_id"] = confirm_id
     if actions is not None:
         payload["actions"] = list(actions)
     return payload

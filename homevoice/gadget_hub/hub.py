@@ -7,6 +7,7 @@ import json
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
@@ -92,8 +93,68 @@ class GadgetHub:
         self.session_timeout_s = int(session_timeout_s)
         self.audio_handler = audio_handler
         self._devices: dict[str, ConnectedGadget] = {}
-        self._dnd_states: dict[str, bool] = {}
+        self._pre_hello_conns: set[WebSocketConnection] = set()
+        self._dnd_states: OrderedDict[str, bool] = OrderedDict()
+        self._max_dnd_entries = 512
+        self._pre_hello_timeout_s = 10.0
         self._lock = threading.Lock()
+
+    def _remember_dnd(self, device_id: str, dnd_active: bool) -> None:
+        self._dnd_states[device_id] = dnd_active
+        self._dnd_states.move_to_end(device_id)
+        while len(self._dnd_states) > self._max_dnd_entries:
+            self._dnd_states.popitem(last=False)
+
+    def track_pre_hello(self, conn: WebSocketConnection) -> float | None:
+        """Track a pre-hello WebSocket connection and apply the pre-hello read timeout."""
+        prev_timeout = conn.get_timeout()
+        conn.set_timeout(self._pre_hello_timeout_s)
+        with self._lock:
+            self._pre_hello_conns.add(conn)
+        return prev_timeout
+
+    def untrack_pre_hello(self, conn: WebSocketConnection, prev_timeout: float | None = None) -> None:
+        with self._lock:
+            self._pre_hello_conns.discard(conn)
+        if prev_timeout is not None:
+            conn.set_timeout(prev_timeout)
+
+    def promote_pre_hello_to_device(
+        self,
+        conn: WebSocketConnection,
+        gadget: ConnectedGadget,
+        prev_timeout: float | None = None,
+    ) -> None:
+        """Atomically move a pre-hello connection into the online device registry."""
+        old_conn: WebSocketConnection | None = None
+        device_id = gadget.hello.device_id
+        with self._lock:
+            self._pre_hello_conns.discard(conn)
+            if device_id in self._dnd_states:
+                self._dnd_states.move_to_end(device_id)
+                gadget.dnd_active = self._dnd_states[device_id]
+            previous = self._devices.get(device_id)
+            if previous is not None:
+                old_conn = previous.conn
+            self._devices[device_id] = gadget
+        conn.set_timeout(prev_timeout)
+        if old_conn is not None:
+            old_conn.close()
+
+    def register_external_gadget(self, gadget: ConnectedGadget) -> None:
+        """Register an adapted device (e.g. xiaozhi_esp32) in the unified registry."""
+        self.promote_pre_hello_to_device(gadget.conn, gadget, gadget.conn.get_timeout())
+
+    def unregister_external_gadget(self, gadget: ConnectedGadget) -> None:
+        with self._lock:
+            current = self._devices.get(gadget.hello.device_id)
+            if current is gadget:
+                del self._devices[gadget.hello.device_id]
+            pending = list(gadget.pending_tools.values())
+            gadget.pending_tools.clear()
+        for evt, box in pending:
+            box.setdefault("error", "device_disconnected")
+            evt.set()
 
     def list_devices(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -107,15 +168,19 @@ class GadgetHub:
             if gadget is None:
                 return {"ok": False, "status": 404, "error": "device_offline"}
             gadget.dnd_active = dnd_active
-            self._dnd_states[device_id] = dnd_active
+            self._remember_dnd(device_id, dnd_active)
         return {"ok": True, "status": 200, "device_id": device_id, "dnd_active": dnd_active}
 
     def close_all(self) -> None:
         with self._lock:
             gadgets = list(self._devices.values())
             self._devices.clear()
+            pre_hello = list(self._pre_hello_conns)
+            self._pre_hello_conns.clear()
         for g in gadgets:
             g.conn.close()
+        for conn in pre_hello:
+            conn.close()
 
     def send_tier2_confirm_card(
         self,
@@ -140,6 +205,7 @@ class GadgetHub:
             title=title,
             body=body,
             ttl_s=ttl_s,
+            confirm_id=confirm_id,
             actions=[
                 {"id": "approve", "label": "确认执行", "style": "danger", "requires_code": True, "confirm_id": confirm_id},
                 {"id": "reject", "label": "取消", "style": "secondary", "confirm_id": confirm_id},
@@ -169,19 +235,20 @@ class GadgetHub:
 
         with self._lock:
             gadget = self._devices.get(device_id)
+            dnd_active = gadget.dnd_active if gadget is not None else False
         if gadget is None:
             return {"ok": False, "status": 404, "error": "device_offline"}
         if not gadget.hello.capabilities.proactive_push:
             return {"ok": False, "status": 409, "error": "proactive_push_unsupported"}
 
         suppressed_by_dnd = (
-            gadget.dnd_active
+            dnd_active
             and req.priority != "urgent"
             and (req.priority == "low" or req.respect_dnd)
         )
         # Any push that attempts to break through DND (urgent or respect_dnd=False) or uses
         # priority="urgent" MUST come from an allowlisted source_agent.
-        requires_urgent_allowlist = req.priority == "urgent" or (gadget.dnd_active and not suppressed_by_dnd)
+        requires_urgent_allowlist = req.priority == "urgent" or (dnd_active and not suppressed_by_dnd)
         if requires_urgent_allowlist and req.source_agent not in self.urgent_push_agents:
             self.orchestrator.audit.append(
                 actor=f"agent:{req.source_agent}",
@@ -255,6 +322,7 @@ class GadgetHub:
     def handle_connection(self, conn: WebSocketConnection) -> None:
         """Drive a single connected Gadget WebSocket lifecycle until disconnect."""
         gadget: ConnectedGadget | None = None
+        prev_timeout = self.track_pre_hello(conn)
         try:
             first = conn.recv_frame()
             if first is None or first[0] != OPCODE_TEXT:
@@ -267,22 +335,15 @@ class GadgetHub:
                 conn.send_text(json.dumps(build_error("invalid_hello", str(exc)), ensure_ascii=False))
                 return
 
-            old_conn: WebSocketConnection | None = None
-            with self._lock:
-                persisted_dnd = self._dnd_states.get(hello.device_id, False)
-                gadget = ConnectedGadget(hello=hello, conn=conn, dnd_active=persisted_dnd)
-                previous = self._devices.get(hello.device_id)
-                if previous is not None:
-                    old_conn = previous.conn
-                self._devices[hello.device_id] = gadget
-            if old_conn is not None:
-                old_conn.close()
+            gadget = ConnectedGadget(hello=hello, conn=conn)
+            self.promote_pre_hello_to_device(conn, gadget, prev_timeout)
 
             gadget.send_json(
                 build_welcome(
                     session_timeout_s=self.session_timeout_s,
                     dnd_active=gadget.dnd_active,
                     accepted_codec=hello.audio.codec,
+                    urgent_sources=sorted(self.urgent_push_agents),
                 )
             )
             self.orchestrator.audit.append(
@@ -306,6 +367,7 @@ class GadgetHub:
         except (WebSocketProtocolError, OSError):
             pass
         finally:
+            self.untrack_pre_hello(conn)
             if gadget is not None:
                 with self._lock:
                     current = self._devices.get(gadget.hello.device_id)
