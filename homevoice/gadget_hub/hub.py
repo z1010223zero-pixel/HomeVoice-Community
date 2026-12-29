@@ -105,17 +105,45 @@ class GadgetHub:
         while len(self._dnd_states) > self._max_dnd_entries:
             self._dnd_states.popitem(last=False)
 
-    def register_external_gadget(self, gadget: ConnectedGadget) -> None:
-        """Register an adapted device (e.g. xiaozhi_esp32) in the unified registry."""
-        old_conn: WebSocketConnection | None = None
+    def track_pre_hello(self, conn: WebSocketConnection) -> float | None:
+        """Track a pre-hello WebSocket connection and apply the pre-hello read timeout."""
+        prev_timeout = conn.get_timeout()
+        conn.set_timeout(self._pre_hello_timeout_s)
         with self._lock:
-            gadget.dnd_active = self._dnd_states.get(gadget.hello.device_id, gadget.dnd_active)
-            previous = self._devices.get(gadget.hello.device_id)
+            self._pre_hello_conns.add(conn)
+        return prev_timeout
+
+    def untrack_pre_hello(self, conn: WebSocketConnection, prev_timeout: float | None = None) -> None:
+        with self._lock:
+            self._pre_hello_conns.discard(conn)
+        if prev_timeout is not None:
+            conn.set_timeout(prev_timeout)
+
+    def promote_pre_hello_to_device(
+        self,
+        conn: WebSocketConnection,
+        gadget: ConnectedGadget,
+        prev_timeout: float | None = None,
+    ) -> None:
+        """Atomically move a pre-hello connection into the online device registry."""
+        old_conn: WebSocketConnection | None = None
+        device_id = gadget.hello.device_id
+        with self._lock:
+            self._pre_hello_conns.discard(conn)
+            if device_id in self._dnd_states:
+                self._dnd_states.move_to_end(device_id)
+                gadget.dnd_active = self._dnd_states[device_id]
+            previous = self._devices.get(device_id)
             if previous is not None:
                 old_conn = previous.conn
-            self._devices[gadget.hello.device_id] = gadget
+            self._devices[device_id] = gadget
+        conn.set_timeout(prev_timeout)
         if old_conn is not None:
             old_conn.close()
+
+    def register_external_gadget(self, gadget: ConnectedGadget) -> None:
+        """Register an adapted device (e.g. xiaozhi_esp32) in the unified registry."""
+        self.promote_pre_hello_to_device(gadget.conn, gadget, gadget.conn.get_timeout())
 
     def unregister_external_gadget(self, gadget: ConnectedGadget) -> None:
         with self._lock:
@@ -294,10 +322,7 @@ class GadgetHub:
     def handle_connection(self, conn: WebSocketConnection) -> None:
         """Drive a single connected Gadget WebSocket lifecycle until disconnect."""
         gadget: ConnectedGadget | None = None
-        with self._lock:
-            self._pre_hello_conns.add(conn)
-        prev_timeout = conn.get_timeout()
-        conn.set_timeout(self._pre_hello_timeout_s)
+        prev_timeout = self.track_pre_hello(conn)
         try:
             first = conn.recv_frame()
             if first is None or first[0] != OPCODE_TEXT:
@@ -310,19 +335,8 @@ class GadgetHub:
                 conn.send_text(json.dumps(build_error("invalid_hello", str(exc)), ensure_ascii=False))
                 return
 
-            conn.set_timeout(prev_timeout)
-            with self._lock:
-                self._pre_hello_conns.discard(conn)
-            old_conn: WebSocketConnection | None = None
-            with self._lock:
-                persisted_dnd = self._dnd_states.get(hello.device_id, False)
-                gadget = ConnectedGadget(hello=hello, conn=conn, dnd_active=persisted_dnd)
-                previous = self._devices.get(hello.device_id)
-                if previous is not None:
-                    old_conn = previous.conn
-                self._devices[hello.device_id] = gadget
-            if old_conn is not None:
-                old_conn.close()
+            gadget = ConnectedGadget(hello=hello, conn=conn)
+            self.promote_pre_hello_to_device(conn, gadget, prev_timeout)
 
             gadget.send_json(
                 build_welcome(
@@ -353,8 +367,7 @@ class GadgetHub:
         except (WebSocketProtocolError, OSError):
             pass
         finally:
-            with self._lock:
-                self._pre_hello_conns.discard(conn)
+            self.untrack_pre_hello(conn)
             if gadget is not None:
                 with self._lock:
                     current = self._devices.get(gadget.hello.device_id)

@@ -11,7 +11,7 @@ from .base import BrainMode, BrainTurnResult, ToolCall
 _TEMP_RE = re.compile(r"(主卧|客厅)空调.*?(\d{1,2})\s*度")
 _ANY_TEMP_RE = re.compile(r"(\d{1,2})\s*度")
 _BRIGHT_RE = re.compile(r"亮度.*?(\d{1,3})\s*%?")
-_BRIGHT_ZH_RE = re.compile(r"百分之([一二三四五六七八九十]+)")
+_BRIGHT_ZH_RE = re.compile(r"百分之([一二三四五六七八九十百]+)")
 _KELVIN_RE = re.compile(r"(\d{4})\s*(?:[kK]|开尔文)")
 _CHINESE_NUMS = {
     "十六": 16, "十七": 17, "十八": 18, "十九": 19, "二十": 20,
@@ -62,11 +62,11 @@ def _extract_kelvin(text: str) -> int | None:
     if m:
         return int(m.group(1))
     if "开尔文" in text:
-        mz = re.search(r"([二三四五六])千(?:(五)百)?\s*开尔文", text)
+        mz = re.search(r"([二三四五六])千(?:([一二三四五六七八九两])百)?\s*开尔文", text)
         if mz:
             base = _ZH_DIGIT[mz.group(1)] * 1000
             if mz.group(2):
-                base += 500
+                base += _ZH_DIGIT[mz.group(2)] * 100
             return base
     return None
 
@@ -310,7 +310,8 @@ class MockJarvisBrain:
             )
 
         # Positive fault-recovery switch commands (only after pre-brain guard passed).
-        if not any(room != "客厅" for room in rooms):
+        _has_direct_neg = any(n in user_text for n in ("没关掉", "没关闭", "没关上", "别", "不要", "勿", "禁止", "不能", "不许"))
+        if not _has_direct_neg and not any(room != "客厅" for room in rooms):
             if "空调" in user_text and "客厅" in user_text and any(k in user_text for k in ("打开", "开空调")):
                 res = invoke("mock-ac-on-1", "home_control_device", {"entity_id": "climate.living_ac", "service": "turn_on"})
                 if res.get("ok"):

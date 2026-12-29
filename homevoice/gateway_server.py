@@ -440,8 +440,16 @@ def create_server(
                 if type(uncertain) is not bool:
                     _send_json(self, 400, {"ok": False, "error": "uncertain must be boolean"})
                     return
-                session_id = body.get("session_id") or self.headers.get("X-HomeVoice-Session-Id")
-                turn_id = body.get("turn_id") or self.headers.get("X-HomeVoice-Turn-Id")
+                session_id = (
+                    body["session_id"]
+                    if "session_id" in body and body["session_id"] is not None
+                    else self.headers.get("X-HomeVoice-Session-Id")
+                )
+                turn_id = (
+                    body["turn_id"]
+                    if "turn_id" in body and body["turn_id"] is not None
+                    else self.headers.get("X-HomeVoice-Turn-Id")
+                )
                 if session_id is not None and not isinstance(session_id, str):
                     _send_json(self, 400, {"ok": False, "error": "session_id must be a string"})
                     return

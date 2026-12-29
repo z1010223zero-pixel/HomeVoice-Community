@@ -151,6 +151,16 @@ class M3OpenAIXiaozhiAndInteropTests(unittest.TestCase):
         self.assertEqual(neg["homevoice"]["route"], "reject")
         self.assertEqual(self.executor.write_count, 1)
 
+        # Falsy non-string session_id / turn_id must return 400 (never silently ignored).
+        for bad_payload in (
+            {"messages": [{"role": "user", "content": "hi"}], "session_id": False},
+            {"messages": [{"role": "user", "content": "hi"}], "turn_id": 0},
+            {"messages": [{"role": "user", "content": "hi"}], "session_id": []},
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                st_bad, _ = _http_json("POST", f"{self.base}/v1/chat/completions", bad_payload, headers=self.headers)
+                self.assertEqual(st_bad, 400)
+
         # SSE streaming mode
         st, ctype, raw = _http_raw(
             "POST",
@@ -244,6 +254,30 @@ class M3OpenAIXiaozhiAndInteropTests(unittest.TestCase):
             self.assertTrue(mcp_blk_obj["payload"]["result"]["isError"])
             blk_body = json.loads(mcp_blk_obj["payload"]["result"]["content"][0]["text"])
             self.assertEqual(blk_body["tier"], "TIER_X_FORBIDDEN")
+        finally:
+            ws.close()
+
+    def test_xiaozhi_pre_hello_tracked_and_closed_by_close_all(self):
+        ws = connect_websocket(
+            "127.0.0.1",
+            self.port,
+            "/v1/xiaozhi/ws",
+            headers={**self.headers, "Device-Id": "idle-xz-01"},
+        )
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with self.hub._lock:
+                    if len(self.hub._pre_hello_conns) == 1:
+                        break
+                time.sleep(0.02)
+            with self.hub._lock:
+                self.assertEqual(len(self.hub._pre_hello_conns), 1)
+            self.hub.close_all()
+            with self.hub._lock:
+                self.assertEqual(len(self.hub._pre_hello_conns), 0)
+            # Socket must now be closed server-side so no frame comes back.
+            self.assertIsNone(ws.recv_frame())
         finally:
             ws.close()
 

@@ -33,6 +33,7 @@ def handle_xiaozhi_connection(
     device_id = _normalize_device_id(hdrs.get("device-id") or hdrs.get("client-id"))
     gadget: ConnectedGadget | None = None
     session_id = f"xz-{secrets.token_hex(6)}"
+    prev_timeout = hub.track_pre_hello(conn)
 
     try:
         first = conn.recv_frame()
@@ -82,7 +83,7 @@ def handle_xiaozhi_connection(
             fw_version=str(hello_raw.get("version", "xiaozhi-ws")),
         )
         gadget = ConnectedGadget(hello=hello, conn=conn, active_session_id=session_id)
-        hub.register_external_gadget(gadget)
+        hub.promote_pre_hello_to_device(conn, gadget, prev_timeout)
 
         conn.send_text(
             json.dumps({
@@ -173,6 +174,7 @@ def handle_xiaozhi_connection(
     except (WebSocketProtocolError, OSError):
         pass
     finally:
+        hub.untrack_pre_hello(conn)
         if gadget is not None:
             hub.unregister_external_gadget(gadget)
         conn.close()
