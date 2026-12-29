@@ -23,7 +23,8 @@ def _http_json(method: str, url: str, payload: dict | None = None, headers: dict
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode("utf-8"))
+        with exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 class GatewayAndMcpTests(unittest.TestCase):

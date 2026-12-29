@@ -115,6 +115,18 @@ class WebSocketConnection:
     def closed(self) -> bool:
         return self._closed
 
+    def get_timeout(self) -> float | None:
+        try:
+            return self._sock.gettimeout()
+        except OSError:
+            return None
+
+    def set_timeout(self, timeout: float | None) -> None:
+        try:
+            self._sock.settimeout(timeout)
+        except OSError:
+            pass
+
     def _read_exact(self, n: int) -> bytes:
         if n == 0:
             return b""
@@ -282,54 +294,63 @@ def connect_websocket(
 ) -> WebSocketConnection:
     """Open a pure-stdlib RFC 6455 WebSocket client connection over plain TCP."""
     sock = socket.create_connection((host, port), timeout=timeout)
-    sock.settimeout(timeout)
-    sec_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-    req_headers = {
-        "Host": f"{host}:{port}",
-        "Upgrade": "websocket",
-        "Connection": "Upgrade",
-        "Sec-WebSocket-Key": sec_key,
-        "Sec-WebSocket-Version": "13",
-    }
-    if headers:
-        for k, v in headers.items():
-            req_headers[str(k)] = str(v)
+    try:
+        sock.settimeout(timeout)
+        sec_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        req_headers: dict[str, str] = {
+            "Host": f"{host}:{port}",
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": sec_key,
+            "Sec-WebSocket-Version": "13",
+        }
+        if headers:
+            lower_map = {k.lower(): k for k in req_headers}
+            for k, v in headers.items():
+                key_str = str(k)
+                existing_key = lower_map.get(key_str.lower())
+                if existing_key is not None and existing_key != key_str:
+                    del req_headers[existing_key]
+                req_headers[key_str] = str(v)
+                lower_map[key_str.lower()] = key_str
 
-    lines = [f"GET {path} HTTP/1.1"]
-    lines.extend(f"{k}: {v}" for k, v in req_headers.items())
-    raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
-    sock.sendall(raw_req)
+        lines = [f"GET {path} HTTP/1.1"]
+        lines.extend(f"{k}: {v}" for k, v in req_headers.items())
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        sock.sendall(raw_req)
 
-    buf = bytearray()
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
-        if not chunk:
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise WebSocketError("connection closed before HTTP upgrade response")
+            buf.extend(chunk)
+            if len(buf) > 32768:
+                raise WebSocketProtocolError("HTTP upgrade response headers too large")
+
+        head_end = buf.index(b"\r\n\r\n")
+        head_bytes = bytes(buf[:head_end])
+        leftover = bytes(buf[head_end + 4 :])
+        header_lines = head_bytes.decode("iso-8859-1").split("\r\n")
+        status_line = header_lines[0]
+        parts = status_line.split(" ", 2)
+        if len(parts) < 2 or parts[0] != "HTTP/1.1" or parts[1] != "101":
+            raise WebSocketError(f"WebSocket upgrade rejected: {status_line}")
+
+        resp_headers: dict[str, str] = {}
+        for line in header_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+        expected_accept = compute_accept_key(sec_key)
+        if resp_headers.get("sec-websocket-accept") != expected_accept:
+            raise WebSocketProtocolError("invalid Sec-WebSocket-Accept header")
+    except Exception:
+        try:
             sock.close()
-            raise WebSocketError("connection closed before HTTP upgrade response")
-        buf.extend(chunk)
-        if len(buf) > 32768:
-            sock.close()
-            raise WebSocketProtocolError("HTTP upgrade response headers too large")
-
-    head_end = buf.index(b"\r\n\r\n")
-    head_bytes = bytes(buf[:head_end])
-    leftover = bytes(buf[head_end + 4 :])
-    header_lines = head_bytes.decode("iso-8859-1").split("\r\n")
-    status_line = header_lines[0]
-    parts = status_line.split(" ", 2)
-    if len(parts) < 2 or parts[0] != "HTTP/1.1" or parts[1] != "101":
-        sock.close()
-        raise WebSocketError(f"WebSocket upgrade rejected: {status_line}")
-
-    resp_headers: dict[str, str] = {}
-    for line in header_lines[1:]:
-        if ":" in line:
-            k, v = line.split(":", 1)
-            resp_headers[k.strip().lower()] = v.strip()
-    expected_accept = compute_accept_key(sec_key)
-    if resp_headers.get("sec-websocket-accept") != expected_accept:
-        sock.close()
-        raise WebSocketProtocolError("invalid Sec-WebSocket-Accept header")
+        except OSError:
+            pass
+        raise
 
     return WebSocketConnection(
         sock,
