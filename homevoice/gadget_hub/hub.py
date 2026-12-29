@@ -101,6 +101,8 @@ class GadgetHub:
         self.session_timeout_s = int(session_timeout_s)
         self.audio_handler = audio_handler
         self.realtime_bridge = realtime_bridge
+        if realtime_bridge is not None and hasattr(realtime_bridge, "set_active_gadget_check"):
+            realtime_bridge.set_active_gadget_check(self.is_active_gadget)
         self._devices: dict[str, ConnectedGadget] = {}
         self._pre_hello_conns: set[WebSocketConnection] = set()
         self._dnd_states: OrderedDict[str, bool] = OrderedDict()
@@ -172,6 +174,11 @@ class GadgetHub:
             evt.set()
         if self.realtime_bridge is not None:
             self.realtime_bridge.on_disconnect(gadget)
+
+    def is_active_gadget(self, gadget: ConnectedGadget) -> bool:
+        """Return True iff gadget is the currently registered, open connection for its device_id."""
+        with self._lock:
+            return self._devices.get(gadget.hello.device_id) is gadget and not gadget.conn.closed
 
     def list_devices(self) -> list[dict[str, Any]]:
         with self._lock:

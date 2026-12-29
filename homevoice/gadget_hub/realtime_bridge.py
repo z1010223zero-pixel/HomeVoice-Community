@@ -10,11 +10,16 @@ import secrets
 import sys
 import threading
 from array import array
+from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from ..brains.base import HOMEVOICE_TOOLS, BrainMode, ToolCall
-from ..brains.doubao_realtime import MSG_AUDIO_ONLY_RESPONSE, MSG_ERROR_RESPONSE
+from ..brains.doubao_realtime import (
+    EVENT_CHAT_TTS_CANCEL,
+    MSG_AUDIO_ONLY_RESPONSE,
+    MSG_ERROR_RESPONSE,
+)
 from ..security import Tier
 from .protocol import build_avatar_state, build_error, build_tts_stop
 
@@ -24,12 +29,13 @@ if TYPE_CHECKING:
 
 _VALID_AVATAR_STATES = frozenset({"idle", "listening", "thinking", "speaking", "alert"})
 _RATE_RE = re.compile(r"rate=(\d+)", re.IGNORECASE)
-_DOUBAO_TURN_END_EVENTS = frozenset({351, 359})
+_DOUBAO_TURN_END_EVENTS = frozenset({351})
+_DOUBAO_DEFAULT_TTS_RATE = 24000
 
 
 def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     """Linearly resample signed 16-bit little-endian mono PCM using only stdlib."""
-    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate or len(pcm) < 2:
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
         return pcm
     usable_len = len(pcm) - (len(pcm) % 2)
     if usable_len < 2:
@@ -66,11 +72,12 @@ def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
 
 
 def pcm_frame_bytes(gadget: ConnectedGadget) -> int:
-    """Return exact PCM16 frame payload size in bytes for pcm_s16le, or 0 for non-PCM codecs."""
+    """Return exact even PCM16 frame payload size in bytes for pcm_s16le, or 0 for non-PCM codecs."""
     audio = gadget.hello.audio
     if audio.codec != "pcm_s16le":
         return 0
-    return max(2, audio.sample_rate * audio.channels * 2 * audio.frame_ms // 1000)
+    raw = audio.sample_rate * audio.channels * 2 * audio.frame_ms // 1000
+    return max(2, raw - (raw % 2))
 
 
 def _parse_pcm_rate(mime_type: str) -> int | None:
@@ -106,7 +113,9 @@ def extract_realtime_event(event: dict[str, Any]) -> dict[str, Any]:
     # Doubao Realtime binary-decoded event shape.
     msg_type = event.get("msg_type")
     if msg_type == MSG_ERROR_RESPONSE:
-        normalized["error"] = f"doubao_error:{event.get('error_code')}"
+        code = event.get("error_code")
+        safe_code = int(code) if type(code) is int else "unknown"
+        normalized["error"] = f"doubao_error:{safe_code}"
         return normalized
     if msg_type == MSG_AUDIO_ONLY_RESPONSE:
         payload = event.get("payload")
@@ -116,12 +125,13 @@ def extract_realtime_event(event: dict[str, Any]) -> dict[str, Any]:
 
     payload = event.get("payload")
     event_id = event.get("event_id")
+    if event_id == EVENT_CHAT_TTS_CANCEL:
+        normalized["interrupted"] = True
+        normalized["next_state"] = "listening"
+        return normalized
+
     if isinstance(payload, dict):
-        if (
-            payload.get("turn_complete") is True
-            or payload.get("tts_finished") is True
-            or event_id in _DOUBAO_TURN_END_EVENTS
-        ):
+        if payload.get("turn_complete") is True or payload.get("tts_finished") is True or event_id in _DOUBAO_TURN_END_EVENTS:
             normalized["flush_tail"] = True
             normalized["next_state"] = "listening"
         state = payload.get("state")
@@ -178,7 +188,10 @@ class _BridgeSession:
     gadget: ConnectedGadget
     queue: asyncio.Queue[bytes | None]
     barge_in_event: asyncio.Event
+    pending_uplink: deque[bytes]
+    drain_scheduled: bool = False
     task: asyncio.Task[None] | None = None
+    # The following fields are mutated strictly on the bridge asyncio event-loop thread.
     pcm_tail: bytearray = field(default_factory=bytearray)
     speaking: bool = False
     closed: bool = False
@@ -193,16 +206,24 @@ class GadgetRealtimeBridge:
         *,
         connector: Callable[..., Any] | None = None,
         max_queue_frames: int = 128,
+        active_gadget_check: Callable[[ConnectedGadget], bool] | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self._connector = connector
         self._max_queue_frames = max(1, int(max_queue_frames))
+        self._active_gadget_check = active_gadget_check
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._sessions: dict[str, _BridgeSession] = {}
         self._closed = False
         self._accepts_session_ids = self._detect_session_id_support()
+        self._default_output_rate = self._detect_default_output_rate()
+
+    def set_active_gadget_check(self, check: Callable[[ConnectedGadget], bool] | None) -> None:
+        """Bind a hub ownership predicate so stale gadgets cannot evict newer sessions."""
+        with self._lock:
+            self._active_gadget_check = check
 
     def _detect_session_id_support(self) -> bool:
         stream_fn = getattr(self.orchestrator.brain, "stream_session", None)
@@ -214,11 +235,34 @@ class GadgetRealtimeBridge:
             return False
         return "session_id" in params and "connect_id" in params
 
+    def _detect_default_output_rate(self) -> int | None:
+        payload_fn = getattr(self.orchestrator.brain, "build_start_session_payload", None)
+        if callable(payload_fn):
+            try:
+                payload = payload_fn()
+                rate = payload.get("tts", {}).get("audio_config", {}).get("sample_rate")
+                if type(rate) is int and rate > 0:
+                    return rate
+            except Exception:
+                pass
+        if self._accepts_session_ids:
+            return _DOUBAO_DEFAULT_TTS_RATE
+        return None
+
     def is_supported(self) -> bool:
         return (
             getattr(self.orchestrator.brain, "mode", None) == BrainMode.REALTIME_DUPLEX
             and callable(getattr(self.orchestrator.brain, "stream_session", None))
         )
+
+    def _is_gadget_active(self, gadget: ConnectedGadget) -> bool:
+        if gadget.conn.closed:
+            return False
+        with self._lock:
+            check = self._active_gadget_check
+        if check is not None:
+            return bool(check(gadget))
+        return True
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop | None:
         with self._lock:
@@ -242,7 +286,7 @@ class GadgetRealtimeBridge:
             return loop
 
     def _enqueue_on_loop(self, session: _BridgeSession, item: bytes | None) -> None:
-        if session.closed:
+        if session.closed and item is not None:
             return
         if item is None:
             while session.queue.full():
@@ -259,13 +303,33 @@ class GadgetRealtimeBridge:
                 pass
         session.queue.put_nowait(item)
 
+    def _drain_pending_on_loop(self, session: _BridgeSession) -> None:
+        while True:
+            with self._lock:
+                if not session.pending_uplink:
+                    session.drain_scheduled = False
+                    return
+                chunk = session.pending_uplink.popleft()
+            self._enqueue_on_loop(session, chunk)
+
     def _start_session_on_loop(self, session: _BridgeSession) -> None:
         if session.closed:
             return
         session.task = asyncio.create_task(self._run_session(session))
 
+    def _reset_session_on_loop(self, session: _BridgeSession) -> None:
+        session.pcm_tail.clear()
+        session.speaking = False
+
+    def _barge_in_on_loop(self, session: _BridgeSession) -> None:
+        if session.closed:
+            return
+        session.pcm_tail.clear()
+        session.speaking = False
+        session.barge_in_event.set()
+
     def _get_or_create_session(self, gadget: ConnectedGadget) -> _BridgeSession | None:
-        if not self.is_supported():
+        if not self.is_supported() or not self._is_gadget_active(gadget):
             return None
         loop = self._ensure_loop()
         if loop is None:
@@ -273,18 +337,23 @@ class GadgetRealtimeBridge:
         device_id = gadget.hello.device_id
         stale: _BridgeSession | None = None
         with self._lock:
-            if self._closed:
+            if self._closed or gadget.conn.closed:
                 return None
             existing = self._sessions.get(device_id)
             if existing is not None and existing.gadget is gadget and not existing.closed:
                 return existing
             if existing is not None:
-                existing.closed = True
-                stale = existing
+                if existing.gadget.conn.closed:
+                    existing.closed = True
+                    stale = existing
+                else:
+                    # A live different gadget currently owns this device_id; refuse eviction.
+                    return None
             session = _BridgeSession(
                 gadget=gadget,
                 queue=asyncio.Queue(maxsize=self._max_queue_frames),
                 barge_in_event=asyncio.Event(),
+                pending_uplink=deque(maxlen=self._max_queue_frames),
             )
             self._sessions[device_id] = session
 
@@ -314,8 +383,13 @@ class GadgetRealtimeBridge:
         session = self._get_or_create_session(gadget)
         if session is None:
             return
-        session.pcm_tail.clear()
-        session.speaking = False
+        with self._lock:
+            loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._reset_session_on_loop, session)
+            except RuntimeError:
+                pass
 
     def on_audio(self, gadget: ConnectedGadget, audio_bytes: bytes) -> None:
         if not audio_bytes:
@@ -323,27 +397,36 @@ class GadgetRealtimeBridge:
         session = self._get_or_create_session(gadget)
         if session is None:
             return
+        schedule_drain = False
         with self._lock:
+            if self._closed or session.closed:
+                return
             loop = self._loop
-        if loop is None or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(self._enqueue_on_loop, session, bytes(audio_bytes))
-        except RuntimeError:
-            pass
+            if loop is None or loop.is_closed():
+                return
+            session.pending_uplink.append(bytes(audio_bytes))
+            if not session.drain_scheduled:
+                session.drain_scheduled = True
+                schedule_drain = True
+        if schedule_drain:
+            try:
+                loop.call_soon_threadsafe(self._drain_pending_on_loop, session)
+            except RuntimeError:
+                with self._lock:
+                    session.drain_scheduled = False
 
     def on_barge_in(self, gadget: ConnectedGadget) -> None:
+        if not self._is_gadget_active(gadget):
+            return
         device_id = gadget.hello.device_id
         with self._lock:
             session = self._sessions.get(device_id)
             loop = self._loop
         if session is None or session.gadget is not gadget or session.closed:
             return
-        session.pcm_tail.clear()
-        session.speaking = False
         if loop is not None and not loop.is_closed():
             try:
-                loop.call_soon_threadsafe(session.barge_in_event.set)
+                loop.call_soon_threadsafe(self._barge_in_on_loop, session)
             except RuntimeError:
                 pass
 
@@ -354,6 +437,7 @@ class GadgetRealtimeBridge:
             if current is None or current.gadget is not gadget:
                 return
             current.closed = True
+            current.pending_uplink.clear()
             del self._sessions[device_id]
             loop = self._loop
         if loop is not None and not loop.is_closed():
@@ -368,6 +452,7 @@ class GadgetRealtimeBridge:
             self._sessions.clear()
             for session in sessions:
                 session.closed = True
+                session.pending_uplink.clear()
             loop = self._loop
             thread = self._thread
             self._loop = None
@@ -377,14 +462,14 @@ class GadgetRealtimeBridge:
             return
 
         async def _shutdown_sessions() -> None:
-            tasks: list[asyncio.Task[None]] = []
             for session in sessions:
                 self._enqueue_on_loop(session, None)
-                if session.task is not None and not session.task.done():
-                    session.task.cancel()
-                    tasks.append(session.task)
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            current = asyncio.current_task()
+            pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
         try:
             future = asyncio.run_coroutine_threadsafe(_shutdown_sessions(), loop)
@@ -397,7 +482,7 @@ class GadgetRealtimeBridge:
             pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
-        if not loop.is_closed():
+        if (thread is None or not thread.is_alive()) and not loop.is_closed():
             loop.close()
 
     def _safe_send_json(self, gadget: ConnectedGadget, payload: dict[str, Any]) -> bool:
@@ -442,15 +527,16 @@ class GadgetRealtimeBridge:
             return
 
         if norm["error"] is not None:
+            safe_reason = str(norm["error"])
             self.orchestrator.audit.append(
                 actor=f"gadget:{device_id}",
                 action="gadget.realtime_error",
                 tier=Tier.TIER_0_READ,
                 outcome="error",
-                reason=str(norm["error"]),
+                reason=safe_reason,
                 params={},
             )
-            self._safe_send_json(gadget, build_error("realtime_error", str(norm["error"])))
+            self._safe_send_json(gadget, build_error("realtime_error", safe_reason))
             self._safe_send_json(gadget, build_avatar_state("idle"))
             session.pcm_tail.clear()
             session.speaking = False
@@ -472,7 +558,7 @@ class GadgetRealtimeBridge:
 
         audio = norm["audio"]
         if isinstance(audio, bytes) and audio:
-            src_rate = norm["audio_rate"]
+            src_rate = norm["audio_rate"] if isinstance(norm["audio_rate"], int) else self._default_output_rate
             dst_rate = gadget.hello.audio.sample_rate
             if gadget.hello.audio.codec == "pcm_s16le" and isinstance(src_rate, int) and src_rate != dst_rate:
                 audio = resample_pcm16_mono(audio, src_rate, dst_rate)
@@ -514,8 +600,9 @@ class GadgetRealtimeBridge:
         def _tool_runner(call: ToolCall) -> dict[str, Any]:
             return self.orchestrator.run_tool_call(call, actor=f"gadget:{device_id}")
 
+        allowed_tools = HOMEVOICE_TOOLS if self.orchestrator.config.brain.allow_tools else []
         kwargs: dict[str, Any] = {
-            "tools": HOMEVOICE_TOOLS,
+            "tools": allowed_tools,
             "barge_in_event": session.barge_in_event,
             "tool_runner": _tool_runner,
         }
@@ -536,21 +623,24 @@ class GadgetRealtimeBridge:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            # Never leak raw exception text (may contain ?key=... URLs or tokens).
+            safe_reason = type(exc).__name__
             self.orchestrator.audit.append(
                 actor=f"gadget:{device_id}",
                 action="gadget.realtime_error",
                 tier=Tier.TIER_0_READ,
                 outcome="error",
-                reason=str(exc),
+                reason=safe_reason,
                 params={},
             )
             if not session.closed and not gadget.conn.closed:
-                self._safe_send_json(gadget, build_error("realtime_error", str(exc)))
+                self._safe_send_json(gadget, build_error("realtime_error", safe_reason))
                 self._safe_send_json(gadget, build_avatar_state("idle"))
         finally:
             session.closed = True
             session.pcm_tail.clear()
             session.speaking = False
             with self._lock:
+                session.pending_uplink.clear()
                 if self._sessions.get(device_id) is session:
                     del self._sessions[device_id]

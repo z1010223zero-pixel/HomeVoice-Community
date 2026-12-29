@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .alerts import CompositeAlertSender, build_alert_sender_from_env
+from .alerts import AuxiliaryAlertSender, build_alert_sender_from_env
 from .brains.base import BrainMode
 from .brains.registry import create_brain, list_supported_brains
 from .env_loader import load_dotenv_file
@@ -127,7 +127,13 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     </div>
     <div id="gadgets" class="feed" style="margin-bottom:10px"></div>
     <div class="row" style="flex-wrap:wrap">
-      <input id="pushTarget" type="text" placeholder="room / device_id（留空按 last_active）" style="max-width:220px">
+      <select id="pushMode" style="background:#09101d;border:1px solid var(--line);border-radius:10px;color:var(--text);padding:8px 10px;font-size:13px">
+        <option value="last_active">自动 (last_active)</option>
+        <option value="room">房间 (room)</option>
+        <option value="device">设备 ID</option>
+        <option value="broadcast">广播 (broadcast)</option>
+      </select>
+      <input id="pushTarget" type="text" placeholder="room 或 device_id（自动/广播留空）" style="max-width:220px">
       <input id="pushAgent" type="text" value="console" placeholder="source_agent" style="max-width:140px">
       <input id="pushText" type="text" placeholder="输入主动播报内容...">
       <button class="primary" onclick="sendPush()">发送推送</button>
@@ -207,11 +213,15 @@ async function refreshGadgets() {
     const toggle = document.createElement('button');
     toggle.textContent = g.dnd_active ? '关闭免打扰' : '开启免打扰';
     toggle.onclick = async () => {
-      await fetch('/v1/devices/' + encodeURIComponent(g.device_id) + '/dnd', {
+      const res = await fetch('/v1/devices/' + encodeURIComponent(g.device_id) + '/dnd', {
         method: 'POST',
         headers: authHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ dnd_active: !g.dnd_active })
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        addMsg('DND 切换失败', `HTTP ${res.status}`, 'block', JSON.stringify(err));
+      }
       await refreshGadgets();
     };
     info.appendChild(stats);
@@ -222,14 +232,26 @@ async function refreshGadgets() {
   }
 }
 async function sendPush() {
+  const mode = document.getElementById('pushMode').value;
   const target = (document.getElementById('pushTarget').value || '').trim();
   const agent = (document.getElementById('pushAgent').value || '').trim() || 'console';
   const text = (document.getElementById('pushText').value || '').trim();
   if (!text) return;
   const payload = { source_agent: agent, speak_text: text, respect_dnd: true };
-  if (target) {
-    if (target.includes('-') || target.includes('_')) payload.device_id = target;
-    else payload.room = target;
+  if (mode === 'broadcast') {
+    payload.strategy = 'broadcast';
+  } else if (mode === 'device') {
+    if (!target) {
+      addMsg('主动推送', '400', 'block', '请输入目标 device_id');
+      return;
+    }
+    payload.device_id = target;
+  } else if (mode === 'room') {
+    if (!target) {
+      addMsg('主动推送', '400', 'block', '请输入目标 room');
+      return;
+    }
+    payload.room = target;
   }
   const r = await fetch('/v1/push', {
     method: 'POST',
@@ -267,7 +289,7 @@ function showConfirm(res) {
 }
 async function resolveConfirm(approve) {
   if (!pendingConfirm) return;
-  const r = await fetch('/v1/confirm/' + pendingConfirm.confirm_id, {
+  const r = await fetch('/v1/confirm/' + encodeURIComponent(pendingConfirm.confirm_id), {
     method: 'POST', headers: authHeaders({'Content-Type':'application/json'}),
     body: JSON.stringify({ approve, code: pendingConfirm.code || '' })
   });
@@ -287,7 +309,12 @@ async function sendText(text) {
     method: 'POST', headers: authHeaders({'Content-Type':'application/json'}),
     body: JSON.stringify({ text })
   });
-  const d = await r.json();
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    addMsg(`你：${text}`, `HTTP ${r.status}`, 'block', d.error || d.reason || JSON.stringify(d));
+    refreshHealth();
+    return;
+  }
   const isBlock = d.route === 'reject' || (d.tool_results || []).some(t => t.tier === 'TIER_X_FORBIDDEN') || (d.action_result && d.action_result.tier === 'TIER_X_FORBIDDEN');
   const confirmItem = (d.tool_results || []).find(t => t.pending_confirm) || (d.action_result && d.action_result.pending_confirm ? d.action_result : null);
   const cls = confirmItem ? 'confirm' : (isBlock ? 'block' : (d.path === 'local' ? 'local' : 'brain'));
@@ -459,10 +486,9 @@ def create_server(
     target_screen_device = screen_alert_device.strip()
     if target_screen_device:
         screen_sender = hub.build_screen_alert_sender(target_screen_device)
-        if orchestrator.alert_sender is not None:
-            orchestrator.alert_sender = CompositeAlertSender([orchestrator.alert_sender, screen_sender])
-        else:
-            orchestrator.alert_sender = screen_sender
+        # Screen cards omit the 6-digit code for kiosk privacy, so they are auxiliary only:
+        # fail-closed delivery strictly requires the primary code-bearing channel to succeed.
+        orchestrator.alert_sender = AuxiliaryAlertSender(orchestrator.alert_sender, screen_sender)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
