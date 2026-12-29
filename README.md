@@ -1,128 +1,93 @@
-# HomeVoice — 零信任多大脑家庭贾维斯
+# HomeVoice — 旧手机 / 旧小爱音箱变身「家庭贾维斯」
 
-把任意 **Home Assistant** 家庭（以及吃灰的旧安卓手机）变成你的本地优先「贾维斯」：**快慢双脑路由** + **豆包 / DeepSeek / 通义千问 / Gemini / GPT / Ollama 可插拔大脑** + **给 AI 装上物理安全阀的零信任控家网关**。
+> **不强求 Home Assistant，也不用买新硬件。** 一台闲置安卓手机或旧小爱音箱，就能接上**豆包 / DeepSeek / 通义千问 / Gemini / GPT / Ollama**（甚至直接拉起官方 App 免费通话）；接上 Home Assistant 后，再解锁**本地快路径 + 零信任物理安全阀**的全屋控制。
 
-> 当前为 `v0.2.0` 开源预览版：核心网关、Web 演示台、MCP 安全桥接、多大脑插件层和豆包实时协议编解码器均已可运行（**零强制第三方依赖，仅需 Python 3.10+**）。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+
+> [!WARNING]
+> **当前状态（Pre-P0 开源预览版 `v0.2.0`）**：核心网关、演示控制台、多大脑接口与 MCP 桥接已可零依赖本地运行，但独立审查已发现 4 类 P0 安全/回读待修复项（否定句前置拦截、统一鉴权与生产隔离、严格状态回读、幂等去重）。**在 [`BACKLOG_AND_ROADMAP.md`](docs/BACKLOG_AND_ROADMAP.md) 中全部 P0 清零前，请仅使用默认 `mock` 模拟器体验，暂勿接入真实 Home Assistant 设备。**
+
+## English Summary
+
+**HomeVoice** turns spare Android phones and legacy smart speakers (such as XiaoAI) into a local-first **home Jarvis** — **Home Assistant is optional**.
+- **Lite Mode (Zero Server)**: An old Android phone connects directly to LLM APIs or launches official free voice calls (Doubao / Gemini / ChatGPT) via an isolated, opt-in App Voice Launcher plugin (`ha_permissions: "none"`).
+- **Hub Mode (Lightweight Gateway)**: Unifies old phones, a built-in no-flash XiaoAI bridge (`bridges/xiaoai/`), and open-protocol terminals (`open-xiaoai`, ESP32, browsers, MCP) with shared personas, reminders, local memory, and pluggable brains (**Doubao, DeepSeek, Qwen, Gemini Live, OpenAI, Ollama**).
+- **Optional Home Assistant + Zero-Trust Firewall**: Tier 0/1/2/X allowlists, strict boolean confirmation, hard blocks on locks & critical plugs, readback verification, and a SHA-256 audit chain — no LLM ever receives your `HA_TOKEN`.
+- Licensed under the [MIT License](LICENSE). See [`docs/PRODUCT_SPEC.md`](docs/PRODUCT_SPEC.md) and [`docs/BACKLOG_AND_ROADMAP.md`](docs/BACKLOG_AND_ROADMAP.md) for the full spec and active P0 fixes.
 
 ---
 
-## 为什么做 HomeVoice？
+## 核心特色
 
-开源语音助手已经不少，但把大模型直接接进家里往往卡在三件事上：
-1. **怕 AI 幻觉乱控家电**：直接给大模型塞 Home Assistant 管理员 Token，万一听错或被提示注入，门锁、NAS/路由器插座、高功率电器都有风险。
-2. **高频指令太慢太贵**：说句「开灯」还要绕云端大模型等 3–5 秒、烧 Token？没必要。
-3. **不想被单一生态绑定**：国内玩家需要直连**豆包 / DeepSeek / 通义千问 / Ollama**，海外玩家希望接 **Gemini Live / OpenAI**，重度玩家希望通过 **MCP** 统一接入任何 Agent。
-
-HomeVoice 的核心设计：
+1. **纯智能助手也成立（无需 Home Assistant）**：围绕客厅闲置旧手机与旧音箱打造桌面时钟、唤醒与连续对话、防鼓包监控、自由换脑、闹钟提醒、天气简报、备忘录和可控本地长期记忆。
+2. **渐进式双模式**：
+   - **Lite 模式**：零服务器，单台旧手机即插即用（直连 API 或通过独立插件拉起豆包/Gemini/GPT 官方 App 免费通话）。
+   - **Hub 模式**：PC / NAS / Docker 跑轻量网关，统一纳管旧手机、免刷机小爱音箱（规划内置 `bridges/xiaoai/`）及开放协议硬件（`open-xiaoai` / ESP32 / MCP）。
+3. **可选 Home Assistant 零信任控家**：大模型永远拿不到 `HA_TOKEN`；所有写入经过 `Tier 0/1/2/X` 分级白名单、门锁/关键插座硬禁、60s 单次验证码二次确认与 SHA-256 哈希链审计。
+4. **国内友好 + 多生态解耦**：开箱预置火山方舟豆包、DeepSeek、通义千问、Ollama、OpenAI，以及豆包实时双工协议与 Gemini Live 骨架。
 
 ```mermaid
 flowchart LR
-    U["语音 / 文本 / 旧安卓中枢"] --> F{"本地快路径<br/>精确中文解析"}
-    F -->|"开灯/关灯/否定拦截"| P["零信任安全网关<br/>Tier 0/1/2/X · 限流 · SHA-256 审计"]
-    F -->|"复杂意图 / 闲聊 / 调参"| B["多大脑插件层 VoiceBrain"]
-    subgraph Brains["可插拔大脑（均拿不到 HA Token）"]
-      B1["火山方舟·豆包 / DeepSeek / Qwen / Ollama<br/>(OpenAI 兼容 Function Calling)"]
-      B2["豆包端到端实时语音<br/>(WebSocket 双工二进制协议)"]
-      B3["Gemini Live<br/>(默认工具隔离)"]
-      B4["任意 MCP 客户端 / Agent"]
-    end
-    B --> B1 & B2 & B3 & B4
-    B1 & B2 & B3 & B4 -->|"仅限受限工具调用"| P
-    P -->|"Tier 0/1 允许"| E["Mock 模拟器 / Home Assistant REST"]
-    P -->|"Tier 2 高危"| C["60s 单次验证码二次确认<br/>失败默认闭锁"]
-    P -->|"Tier X 门锁/关键插座"| X["硬拦截 + 审计告警"]
+    U1["旧安卓手机<br/>Lite 直连 / Hub 终端"] --> G["HomeVoice 网关<br/>(鉴权 / 幂等 / 前置守卫)"]
+    U2["旧小爱音箱<br/>bridges/xiaoai/（规划）"] --> G
+    U3["open-xiaoai / ESP32 /<br/>浏览器 / MCP"] --> G
+    G --> FP["本地快路径<br/>精确中文解析"]
+    G --> SK["纯助手技能 & 记忆<br/>（无需 HA）"]
+    G --> MB["VoiceBrain 多大脑插件<br/>豆包 / DeepSeek / 通义 / Gemini / Ollama"]
+    FP & MB --> FW["零信任安全阀（可选 HA）<br/>Tier 0/1/2/X · 审计链"]
+    FW --> E["Mock 模拟器 / Home Assistant"]
 ```
 
 ---
 
-## 30 秒零依赖体验（无需 API Key、无需真实设备）
+## 30 秒零依赖体验（默认纯模拟，无真实设备风险）
 
-### 1. 启动 Jarvis 实时演示台与零信任网关
+仅需 **Python 3.10+**，无需 API Key 或 Docker：
 
 ```sh
+# 1. 启动 Jarvis 演示控制台与网关
 python -X utf8 -m homevoice.gateway_server
-```
+# 浏览器打开 http://127.0.0.1:18780
 
-打开浏览器访问 `http://127.0.0.1:18780`，一键点击即可体验：
-- `打开客厅灯` → **本地毫秒级快路径**（`brain_calls=0`）
-- `家里现在状态怎么样` → **大脑工具查询（Tier 0）**
-- `客厅灯亮度调到50%` → **大脑工具安全控制（Tier 1）**
-- `打开鱼缸加热棒` → **高风险二次确认（Tier 2，严格布尔校验）**
-- `打开大门门锁` / `关掉NAS插座` → **硬拦截（Tier X）**
-- `别开灯` → **否定词拦截（绝不转交云端绕过）**
-- 右侧实时校验 **SHA-256 哈希审计链**
-
-### 2. 启动标准 MCP 安全工具服务（stdio）
-
-```sh
+# 2. 启动零依赖 MCP stdio 服务
 python -X utf8 -m homevoice.mcp_bridge --config examples/jarvis.example.json
-```
 
-把任何支持 MCP 的 Agent（桌面助理、代码助理、自定义工作流）接到此进程，它们**永远拿不到 `HA_TOKEN`**，所有控制都经过同一套 Tier 0/1/2/X 策略。
-
-### 3. 运行原版纯离线命令行模拟
-
-```sh
+# 3. 运行离线命令行模拟器
 python -X utf8 -m homevoice
-python -X utf8 -m homevoice 打开客厅灯 关灯 别开灯 打开台灯
-python -X utf8 -m homevoice --uncertain 开灯
-python -X utf8 -m homevoice --config examples/alternate.json 打开走廊灯
 ```
 
----
-
-## 5 分钟接入真实豆包 & Home Assistant
-
-1. 复制 `.env.example` 为 `.env`，按需填写（**切勿提交 `.env`**）：
-
-   ```env
-   HOMEVOICE_EXECUTOR=homeassistant
-   HA_URL=http://homeassistant.local:8123
-   HA_TOKEN=你的_HA_长期访问令牌
-
-   # 推荐新手：火山方舟豆包（或改为 deepseek / qwen / openai / ollama）
-   HOMEVOICE_BRAIN=doubao
-   VOLC_ARK_API_KEY=你的火山方舟_API_Key
-   VOLC_ARK_MODEL=doubao-1-5-pro-32k-250115
-   ```
-
-2. 复制 `examples/jarvis.example.json` 为你自己的家庭策略文件（例如 `my-home.json`），将生产环境的 `allow_inline_demo_confirm` 设为 `false`，填入真实实体 ID、房间与别名，启动网关：
-
-   ```sh
-   python -X utf8 -m homevoice.gateway_server --config my-home.json --brain doubao --executor homeassistant
-   ```
-
-3. 或使用 Docker Compose 一键运行：
-
-   ```sh
-   docker compose up --build
-   ```
-
-详细接入方式（包含**豆包级联省钱方案**与**豆包端到端实时双工语音 WebSocket 方案**）见 [豆包与多大脑接入指南](docs/BRAINS_DOUBAO.md)。
+> 接入火山方舟豆包 / DeepSeek / Ollama 与豆包实时语音的配置步骤见 [豆包与多大脑接入指南](docs/BRAINS_DOUBAO.md)。真实 Home Assistant 接入请等待 P0 项闭环后再开启。
 
 ---
 
-## 当前完成度与诚实边界
+## 当前完成度一览
 
 | 模块 | 状态 | 说明 |
 |---|---|---|
-| 零信任策略引擎 (`Tier 0/1/2/X` + 限流 + 二次确认 + 审计链) | ✅ 可运行 | 严格布尔 `approve` 校验、告警失败闭锁、凭据自动脱敏 |
-| 本地快路径中文解析 + 否定词/句首缺失保护 | ✅ 可运行 | 复用严格整句规则，否定句绝不回退云端 |
-| `MockJarvisBrain` + `OpenAICompatibleBrain`（豆包/DeepSeek/Qwen/OpenAI/Ollama） | ✅ 可运行 | 标准库实现完整多轮 Function Calling 循环 |
-| `MockHomeExecutor` + `HomeAssistantExecutor` | ✅ 可运行 | 支持状态查询、控制与回读 |
-| HTTP 网关 + 离线自包含 Web 演示台 + MCP stdio 桥接 | ✅ 可运行 | 零强制第三方依赖 |
-| `DoubaoRealtimeBrain` 二进制协议编解码与会话骨架 | 🟡 骨架 | 编解码器已单测；真实双向音频需安装 `websockets` 与有效火山凭证 |
-| `GeminiLiveBrain` 会话配置与工具隔离骨架 | 🟡 骨架 | 默认 `allow_home_tools=false`（纯闲聊隔离） |
-| 通用安卓旧手机中枢 APK（防鼓包电量上报 / 唤醒） | ⏳ 路线图 | 架构设计见 [架构蓝图](docs/ARCHITECTURE.md) |
-| 本地语音前端（Paraformer/SenseVoice + Silero VAD） | ⏳ 路线图 | 作为可选服务挂载，核心网关保持轻量 |
+| MIT 许可证、产品规格书、P0/P1/P2 路线图 | ✅ 已定稿 | 见下方文档导航 |
+| 零信任分级策略、限流、二次确认、SHA-256 审计链 | 🟡 基础实现 | P0-2 待补齐统一鉴权、生产隔离与真实告警通道 |
+| 本地快路径解析 | 🟡 基础实现 | P0-1 待把否定/疑问前置守卫扩展到全部控制意图 |
+| 多大脑插件层（Mock / 豆包方舟 / DeepSeek / Qwen / OpenAI / Ollama） | ✅ 已实现 | 未联网实测；Mock 需修复 P0-1 跨房间回退 |
+| `MockHomeExecutor` / `HomeAssistantExecutor` | 🟡 基础实现 | P0-3 待拆分「已送达」与「回读已确认」 |
+| Web 控制台 / MCP stdio 桥接 / Docker 配置 | ✅ 基础实现 | P0-5 待补充 `.env` 一致加载、CI 与容器实测 |
+| `DoubaoRealtimeBrain` / `GeminiLiveBrain` | 🟡 协议骨架 | 编解码与隔离载荷已单测，待真并发全双工联调 |
+| OpenAI 兼容入口 `POST /v1/chat/completions` | ⏳ P1 | 承接 `open-xiaoai`、`xiaozhi-esp32` 与 HA |
+| 内置免刷机小爱桥接 `bridges/xiaoai/` | ⏳ P1 | 独立子目录，标注 ~2–3s 轮询延迟与上游风险 |
+| 通用 Android Hub APK（Lite + Hub 双模式） | ⏳ P1 | 桌面时钟、唤醒、连续对话、防鼓包监控 |
+| 独立「App 语音直达插件」 | ⏳ P1 | 豆包/Gemini/ChatGPT 免费通话，零 HA 权限 |
+| 无 HA 纯助手技能与记忆 | ⏳ P1 | 闹钟提醒、天气简报、备忘录、可控本地记忆 |
 
 ---
 
-## 文档导航
+## 文档导航（协作唯一真相源）
 
-- [系统架构蓝图（快慢双脑 + 零信任网关 + 旧手机中枢）](docs/ARCHITECTURE.md)
-- [豆包（Doubao）与多大脑接入指南](docs/BRAINS_DOUBAO.md)
-- [来源与许可清单](docs/RIGHTS.md)
+- **[`docs/PRODUCT_SPEC.md`](docs/PRODUCT_SPEC.md)** — 完整产品规格书（双模式、纯助手价值、App 直达插件、`bridges/xiaoai/`、6 条零信任不变量）
+- **[`docs/BACKLOG_AND_ROADMAP.md`](docs/BACKLOG_AND_ROADMAP.md)** — 审计问题清单、P0–P2 待办、验收用例与并行防冲突分工表
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — 分层架构图与模块职责
+- [`docs/BRAINS_DOUBAO.md`](docs/BRAINS_DOUBAO.md) — 豆包（Doubao）与多大脑接入指南
+- [`docs/RIGHTS.md`](docs/RIGHTS.md) — MIT 许可与第三方依赖合规边界
+- [`LICENSE`](LICENSE) — MIT 开源许可证
 
 ## 运行测试
 
