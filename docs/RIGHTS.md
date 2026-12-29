@@ -22,7 +22,7 @@
 
 | 规划模块 | 预期外部依赖 / 协议 | 合规与隔离约束 |
 |---|---|---|
-| `open-xiaoai` 流式旧小爱适配（M3） | 开源 `open-xiaoai` 流式音频/事件协议 | 仅做网关协议适配与配置说明，不打包第三方固件镜像或私有二进制 |
+| `open-xiaoai` 流式旧小爱适配（已实现） | 仅适配开放流式 WebSocket 协议（`homevoice/gadget_hub/open_xiaoai_adapter.py`） | 纯标准库实现，不打包第三方固件镜像或私有二进制 |
 | `bridges/xiaoai/requirements.txt`（可选免刷机小爱桥接） | `miservice==3.0.1`（MIT，上游 `https://github.com/Yonsm/MiService`，已锁定 SHA-256：`54d038808248fa0a5c1a1ec0140e2540605ef948283eb5e08fcdcf6724d27be`） | 独立子目录与可选 Compose profile，默认关闭，披露 `~2–3s` 轮询延迟与上游风险；凭据仅经独立 `.env` 注入 |
 | `clients/android-gadget/build.gradle.kts` | `com.squareup.okhttp3:okhttp:4.12.0`（Apache-2.0）；测试依赖 `junit:junit:4.13.2`（EPL-1.0）、`org.json:json:20240303`（JSON License） | 由 Gradle 在构建时从 Maven Central 拉取，不在 Git 仓库提交 APK 或 JAR |
 | `xiaozhi` 硬件协议兼容适配（M3） | 开源 `xiaozhi` WebSocket / Opus / Device-MCP 协议规范 | 网关层协议兼容，不直接搬运或分发外部固件仓库代码 |

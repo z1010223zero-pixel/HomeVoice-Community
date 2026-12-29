@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import secrets
 import threading
 import time
@@ -35,7 +36,7 @@ from .ws_transport import OPCODE_BINARY, OPCODE_TEXT, WebSocketConnection, WebSo
 AudioHandler = Callable[["ConnectedGadget", bytes], bytes | None]
 
 
-_FORBIDDEN_TOOL_PREFIXES = ("shell", "exec", "eval", "system", "cmd", "file.")
+_FORBIDDEN_TOOL_RE = re.compile(r"^(?:shell|exec|eval|system|cmd|file)(?:$|[._:-])", re.IGNORECASE)
 _VALID_ROUTING_STRATEGIES = frozenset({"last_active", "room", "broadcast"})
 
 
@@ -209,6 +210,8 @@ class GadgetHub:
             gadget = self._devices.get(device_id)
         if gadget is None:
             return {"ok": False, "status": 404, "error": "device_offline"}
+        if gadget.conn.closed:
+            return {"ok": False, "status": 503, "error": "device_disconnected"}
         if not gadget.hello.capabilities.screen:
             return {"ok": False, "status": 409, "error": "device_has_no_screen"}
         card = build_ui_card(
@@ -227,6 +230,8 @@ class GadgetHub:
             gadget.send_json(card)
         except OSError:
             return {"ok": False, "status": 503, "error": "send_failed"}
+        if gadget.conn.closed:
+            return {"ok": False, "status": 503, "error": "device_disconnected"}
         return {"ok": True, "status": 200, "device_id": device_id, "card_id": card_id}
 
     def build_screen_alert_sender(self, device_id: str) -> Callable[[dict[str, Any]], bool]:
@@ -269,8 +274,7 @@ class GadgetHub:
         if type(timeout_s) not in (int, float) or not (0.1 <= float(timeout_s) <= 30.0):
             return {"ok": False, "status": 400, "error": "timeout_s_out_of_bounds"}
 
-        lower_tool = tool_name.lower()
-        if lower_tool in _FORBIDDEN_TOOL_PREFIXES or lower_tool.startswith(("shell.", "exec.", "file.")):
+        if _FORBIDDEN_TOOL_RE.match(tool_name):
             self.orchestrator.audit.append(
                 actor=actor,
                 action="gadget.tool_invoke",
@@ -281,11 +285,22 @@ class GadgetHub:
             )
             return {"ok": False, "status": 403, "error": "tool_forbidden", "tool": tool_name}
 
+        call_id = f"call-{secrets.token_hex(6)}"
+        evt = threading.Event()
+        box: dict[str, Any] = {}
         with self._lock:
             gadget = self._devices.get(device_id)
-        if gadget is None:
-            return {"ok": False, "status": 404, "error": "device_offline"}
-        if tool_name not in gadget.hello.capabilities.local_mcp_tools:
+            if gadget is None:
+                return {"ok": False, "status": 404, "error": "device_offline"}
+            if gadget.conn.closed:
+                return {"ok": False, "status": 503, "error": "device_disconnected"}
+            if tool_name not in gadget.hello.capabilities.local_mcp_tools:
+                allow_ok = False
+            else:
+                allow_ok = True
+                gadget.pending_tools[call_id] = (evt, box)
+
+        if not allow_ok:
             self.orchestrator.audit.append(
                 actor=actor,
                 action="gadget.tool_invoke",
@@ -295,12 +310,6 @@ class GadgetHub:
                 params={"device_id": device_id, "tool": tool_name},
             )
             return {"ok": False, "status": 403, "error": "tool_not_allowlisted", "tool": tool_name}
-
-        call_id = f"call-{secrets.token_hex(6)}"
-        evt = threading.Event()
-        box: dict[str, Any] = {}
-        with self._lock:
-            gadget.pending_tools[call_id] = (evt, box)
 
         try:
             gadget.send_json({
@@ -315,6 +324,10 @@ class GadgetHub:
             with self._lock:
                 gadget.pending_tools.pop(call_id, None)
             return {"ok": False, "status": 503, "error": "send_failed"}
+        if gadget.conn.closed:
+            with self._lock:
+                gadget.pending_tools.pop(call_id, None)
+            return {"ok": False, "status": 503, "error": "device_disconnected"}
 
         if not evt.wait(timeout=float(timeout_s)):
             with self._lock:
@@ -370,6 +383,8 @@ class GadgetHub:
             return {"ok": False, "status": 400, "error": "room_must_be_string"}
         room_clean = room.strip() if isinstance(room, str) else ""
         strategy = "room" if room_clean and raw_strategy == "last_active" else raw_strategy
+        if strategy == "room" and not room_clean:
+            return {"ok": False, "status": 400, "error": "room_required"}
 
         with self._lock:
             eligible = [g for g in self._devices.values() if g.hello.capabilities.proactive_push]
@@ -378,8 +393,6 @@ class GadgetHub:
             return {"ok": False, "status": 404, "error": "no_online_device"}
 
         if strategy == "room":
-            if not room_clean:
-                return {"ok": False, "status": 400, "error": "room_required"}
             in_room = [g for g in eligible if g.hello.room == room_clean]
             if not in_room:
                 return {"ok": False, "status": 404, "error": "no_device_in_room", "room": room_clean}

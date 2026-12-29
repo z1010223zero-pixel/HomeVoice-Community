@@ -244,6 +244,19 @@ class M4MultiRoomAndOpenXiaoAITests(unittest.TestCase):
             lock_reply = json.loads(ws.recv_frame()[1].decode("utf-8"))
             self.assertFalse(lock_reply["ok"])
             self.assertEqual(self.executor.write_count, 1)
+
+            # uncertain=true must return clarify with 0 writes (and echo custom session_id).
+            ws.send_text(json.dumps({
+                "type": "instruction",
+                "text": "打开客厅灯",
+                "uncertain": True,
+                "session_id": "custom-ox-sid",
+                "turn_id": "ox-unc-1",
+            }))
+            unc_reply = json.loads(ws.recv_frame()[1].decode("utf-8"))
+            self.assertEqual(unc_reply["route"], "clarify")
+            self.assertEqual(unc_reply["session_id"], "custom-ox-sid")
+            self.assertEqual(self.executor.write_count, 1)
         finally:
             ws.close()
 
@@ -283,15 +296,17 @@ class M4MultiRoomAndOpenXiaoAITests(unittest.TestCase):
             self.assertEqual(st_u, 403)
             self.assertEqual(body_u["error"], "tool_not_allowlisted")
 
-            # Forbidden shell tool -> 403
-            st_s, body_s = _http_json(
-                "POST",
-                f"{self.base}/v1/devices/tool-dev/tool",
-                {"tool": "shell.exec"},
-                headers=self.headers,
-            )
-            self.assertEqual(st_s, 403)
-            self.assertEqual(body_s["error"], "tool_forbidden")
+            # Forbidden shell/eval/system/cmd/file variants -> 403
+            for bad_tool in ("shell.exec", "shell_exec", "exec_cmd", "eval.run", "system.reboot", "cmd.exec", "file"):
+                with self.subTest(bad_tool=bad_tool):
+                    st_s, body_s = _http_json(
+                        "POST",
+                        f"{self.base}/v1/devices/tool-dev/tool",
+                        {"tool": bad_tool},
+                        headers=self.headers,
+                    )
+                    self.assertEqual(st_s, 403)
+                    self.assertEqual(body_s["error"], "tool_forbidden")
 
             # Declared tool round-trip succeeds
             def _responder():
@@ -333,6 +348,21 @@ class M4MultiRoomAndOpenXiaoAITests(unittest.TestCase):
             with self.hub._lock:
                 gadget = self.hub._devices["tool-dev"]
                 self.assertEqual(len(gadget.pending_tools), 0)
+
+            # Closed socket still in registry must fail closed immediately with 503 (no timeout hang).
+            with self.hub._lock:
+                gadget = self.hub._devices["tool-dev"]
+                gadget.conn._closed = True
+            st_closed, body_closed = _http_json(
+                "POST",
+                f"{self.base}/v1/devices/tool-dev/tool",
+                {"tool": "device.set_volume", "params": {"volume": 10}, "timeout_s": 2.0},
+                headers=self.headers,
+            )
+            self.assertEqual(st_closed, 503)
+            self.assertEqual(body_closed["error"], "device_disconnected")
+            sender = self.hub.build_screen_alert_sender("tool-dev")
+            self.assertFalse(sender({"confirm_id": "cid-x", "action": "ha.control", "params": {}}))
         finally:
             ws.close()
 

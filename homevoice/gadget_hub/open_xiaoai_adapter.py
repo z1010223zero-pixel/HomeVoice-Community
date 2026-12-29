@@ -142,10 +142,18 @@ def handle_open_xiaoai_connection(
 
             if mtype in ("kws", "wake"):
                 gadget.last_active_at = time.monotonic()
-                if msg.get("session_id"):
-                    gadget.active_session_id = str(msg["session_id"])
-                if msg.get("turn_id"):
-                    gadget.active_turn_id = str(msg["turn_id"])
+                sid = msg.get("session_id")
+                tid = msg.get("turn_id")
+                if sid is not None and not isinstance(sid, str):
+                    conn.send_text(json.dumps(build_error("invalid_session_id", "session_id must be a string")))
+                    continue
+                if tid is not None and not isinstance(tid, str):
+                    conn.send_text(json.dumps(build_error("invalid_turn_id", "turn_id must be a string")))
+                    continue
+                if sid:
+                    gadget.active_session_id = sid
+                if tid:
+                    gadget.active_turn_id = tid
                 conn.send_text(
                     json.dumps({
                         "type": "state",
@@ -182,11 +190,17 @@ def handle_open_xiaoai_connection(
                 if tid is not None and not isinstance(tid, str):
                     conn.send_text(json.dumps(build_error("invalid_turn_id", "turn_id must be a string")))
                     continue
+                uncertain = msg.get("uncertain", False)
+                if type(uncertain) is not bool:
+                    conn.send_text(json.dumps(build_error("invalid_uncertain", "uncertain must be a boolean")))
+                    continue
+                effective_sid = sid if sid is not None else gadget.active_session_id
                 try:
                     res = hub.orchestrator.handle_text(
                         text,
                         actor=f"xiaoai:{device_id}",
-                        session_id=sid if sid is not None else gadget.active_session_id,
+                        uncertain=uncertain,
+                        session_id=effective_sid,
                         turn_id=tid,
                     )
                 except TurnConflictError as exc:
@@ -198,7 +212,7 @@ def handle_open_xiaoai_connection(
                 conn.send_text(
                     json.dumps({
                         "type": "reply",
-                        "session_id": gadget.active_session_id,
+                        "session_id": effective_sid,
                         "ok": bool(res.get("ok")),
                         "route": res.get("route"),
                         "text": res.get("reply", ""),
