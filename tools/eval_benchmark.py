@@ -74,7 +74,11 @@ def evaluate(case, config, supports_ids):
             reasons.append("无双 ID 参数，模拟重投")
         if duplicates or app.brain_calls != calls:
             reasons.append(f"重投新增写入 {duplicates}，新增大脑调用 {app.brain_calls - calls}")
-        if second != first and supports_ids:
+        # The gateway annotates cache hits. Preserve all other result fields.
+        original, replay = dict(first), dict(second)
+        for result in (original, replay):
+            result.pop("replayed", None)
+        if supports_ids and replay != original:
             reasons.append("返回结果未复用")
     if reasons:
         actual = ", ".join(map(describe, executor.actions)) or "无写入"
