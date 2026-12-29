@@ -123,6 +123,55 @@ class TelegramAlertSender:
             return False
 
 
+class CompositeAlertSender:
+    """Try multiple AlertSenders; returns True iff at least one sender succeeds (fail-closed)."""
+
+    def __init__(self, senders: list[Callable[[dict[str, Any]], bool]]) -> None:
+        self._senders = list(senders)
+
+    def __call__(self, alert_payload: dict[str, Any]) -> bool:
+        if not self._senders:
+            return False
+        delivered = False
+        for sender in self._senders:
+            try:
+                if sender(alert_payload):
+                    delivered = True
+            except Exception:
+                continue
+        return delivered
+
+
+class AuxiliaryAlertSender:
+    """Deliver a primary code-bearing alert and notify a code-less auxiliary channel (e.g. screen card).
+
+    Fail-closed invariant: returns True ONLY when the primary code-bearing sender succeeds.
+    """
+
+    def __init__(
+        self,
+        primary: Callable[[dict[str, Any]], bool] | None,
+        auxiliary: Callable[[dict[str, Any]], bool],
+    ) -> None:
+        self._primary = primary
+        self._auxiliary = auxiliary
+
+    def __call__(self, alert_payload: dict[str, Any]) -> bool:
+        primary_ok = False
+        if self._primary is not None:
+            try:
+                primary_ok = bool(self._primary(alert_payload))
+            except Exception:
+                primary_ok = False
+        if not primary_ok:
+            return False
+        try:
+            self._auxiliary(alert_payload)
+        except Exception:
+            pass
+        return True
+
+
 def build_alert_sender_from_env() -> Callable[[dict[str, Any]], bool] | None:
     """Build a confirmation alert sender from environment variables, or None if unconfigured."""
     webhook_url = os.getenv("HOMEVOICE_ALERT_WEBHOOK_URL", "").strip()
