@@ -32,6 +32,10 @@ class Connection(val link: Link, val key: String, val address: String,
     }
 }
 
+// Live can deliver JSON in binary WebSocket frames. Hub binary frames are PCM.
+internal fun Link.liveJson(bytes: ByteString): String? =
+    if (this == Link.GEMINI) bytes.utf8() else null
+
 class Session(private val cfg: Connection, private val status: (Face) -> Unit,
               private val display: (Card?) -> Unit, private val ended: () -> Unit) : WebSocketListener() {
     private val main = Handler(Looper.getMainLooper())
@@ -204,8 +208,10 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
         }
     }
 
-    override fun onMessage(webSocket: WebSocket, bytes: ByteString) = dispatch {
-        if (hub && bytes.size == 641 && bytes[0].toInt() == 2) play(bytes.substring(1).toByteArray())
+    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+        cfg.link.liveJson(bytes)?.let { return onMessage(webSocket, it) }
+        if (hub && bytes.size == 641 && bytes[0].toInt() == 2)
+            dispatch { play(bytes.substring(1).toByteArray()) }
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) = dispatch {
