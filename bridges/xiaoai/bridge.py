@@ -1,0 +1,129 @@
+"""Opt-in polling bridge. Only the community SDK handles speaker access."""
+import argparse
+import asyncio
+from collections import deque
+import hashlib
+import json
+import logging
+from pathlib import Path
+import sys
+import time
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+import uuid
+
+
+def config(file):
+    fields = {"MI_USER", "MI_PASS", "MI_DEVICE_ID", "GATEWAY_URL", "GADGET_TOKEN", "PREFIX"}
+    values = {}
+    for raw in file.read_text(encoding="utf-8-sig").splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        name, sep, value = raw.partition("=")
+        if not sep or name not in fields or name in values or not value.strip():
+            raise ValueError("invalid bridge settings")
+        values[name] = value.strip()
+    if values.keys() != fields:
+        raise ValueError("incomplete settings")
+    url = urlsplit(values["GATEWAY_URL"])
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or url.path not in ("", "/") or url.fragment or url.query):
+        raise ValueError("HTTPS gateway origin required")
+    return values
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def ask(origin, credential, text, session, turn):
+    payload = json.dumps({"session_id": session, "turn_id": turn, "text": text}).encode()
+    req = Request(origin.rstrip("/") + "/v1/chat", data=payload, method="POST", headers={
+        "Authorization": "Bearer " + credential, "Content-Type": "application/json"})
+    with build_opener(NoRedirect).open(req, timeout=12) as response:
+        data = json.loads(response.read(65536))
+    reply = data.get("reply")
+    if (data.get("ok") is not True or not isinstance(reply, str) or not reply.strip()
+            or data.get("pending_confirm") or data.get("code") or credential in reply):
+        return None
+    return reply[:300]
+
+
+class Bridge:
+    def __init__(self, speaker, device, prefix, gateway, clock=time.time):
+        self.speaker, self.device = speaker, device
+        self.prefix, self.gateway = prefix, gateway
+        self.clock = clock
+        self.after = int(clock() * 1000)
+        self.seen = deque(maxlen=256)
+        self.session = uuid.uuid4().hex
+
+    async def poll(self):
+        items = await self.speaker.get_latest_ask(self.device)
+        now = int(self.clock() * 1000)
+        selected = []
+        for item in items:
+            stamp = item.get("timestamp_ms")
+            key = item.get("request_id")
+            if (type(stamp) is not int or not isinstance(key, str) or not key or
+                    stamp <= self.after or stamp <= now - 15000 or stamp > now + 1000):
+                continue
+            turn = hashlib.sha256(key.encode()).hexdigest()
+            if turn in self.seen:
+                continue
+            self.seen.append(turn)
+            for answer in item.get("response", {}).get("answer", []):
+                text = answer.get("question")
+                if isinstance(text, str) and text.startswith(self.prefix):
+                    question = text[len(self.prefix):].strip()
+                    if 0 < len(question) <= 512:
+                        selected.append((stamp, turn, question))
+                    break
+        if not selected:
+            return False
+        # Only speak the newest request. Never replay a stale queue or retry TTS.
+        self.after, turn, text = max(selected)
+        reply = await self.gateway(text, self.session, turn)
+        if not reply:
+            return False
+        return await self.speaker.text_to_speech(self.device, reply)
+
+
+async def run():
+    from miservice import MiAccount, MiNAService
+    values = config(Path(__file__).with_name(".env"))
+    account = MiAccount(None, values["MI_USER"], values["MI_PASS"],
+                        token_store=None, otp_callback=None)
+    speaker = MiNAService(account)
+
+    async def gateway(text, session, turn):
+        return await asyncio.to_thread(ask, values["GATEWAY_URL"], values["GADGET_TOKEN"],
+                                       text, session, turn)
+
+    bridge = Bridge(speaker, values["MI_DEVICE_ID"], values["PREFIX"], gateway)
+    failures = 0
+    while True:
+        try:
+            await asyncio.wait_for(bridge.poll(), 25)
+            failures = 0
+        except Exception:
+            failures += 1
+            if failures >= 3:
+                raise
+            print("Poll failed. Backing off.", file=sys.stderr)
+        await asyncio.sleep(2.5 * (2 ** failures))
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--enable-cloud", action="store_true")
+    if not cli.parse_args().enable_cloud:
+        cli.exit(message="Cloud bridge disabled.\n")
+    logging.disable(logging.CRITICAL)
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        sys.exit("Bridge stopped. Check settings and provider access.")
