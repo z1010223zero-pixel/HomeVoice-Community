@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!homevoice/
+!homevoice/**/*.py
+!examples/
+!examples/demo.json
+!examples/alternate.json
+!examples/jarvis.example.json

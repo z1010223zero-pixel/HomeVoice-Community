@@ -3,6 +3,11 @@
 !/.gitattributes
 !/LICENSE
 !/README.md
+!/CHANGELOG.md
+!/SECURITY.md
+!/CONTRIBUTING.md
+!/.dockerignore
+!/.editorconfig
 !/Dockerfile
 !/docker-compose.yml
 !/.env.example
@@ -23,6 +28,8 @@
 !/tests/fixtures/
 !/tests/fixtures/*.json
 !/.github/
+!/.github/PULL_REQUEST_TEMPLATE.md
+!/.github/dependabot.yml
 !/.github/workflows/
 !/.github/workflows/*.yml
 !/tools/

@@ -5,14 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "homevoice-community"
 version = "0.2.0"
-description = "Zero-trust multi-brain home Jarvis gateway (Doubao / DeepSeek / Qwen / Gemini / OpenAI / Ollama + Home Assistant)"
+description = "Chinese voice gateway with local command routing and optional Home Assistant integration"
+license = {file = "LICENSE"}
+keywords = ["home-assistant", "voice", "automation", "mandarin"]
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-realtime = ["websockets>=13.0"]
+realtime = ["websockets>=14.0"]
 asr = ["onnxruntime>=1.19", "numpy>=1.26"]
+
+[project.scripts]
+homevoice = "homevoice.__main__:main"
+homevoice-gateway = "homevoice.gateway_server:main"
+homevoice-mcp = "homevoice.mcp_bridge:main"
+
+[tool.setuptools.data-files]
+"share/homevoice/examples" = ["examples/demo.json", "examples/alternate.json", "examples/jarvis.example.json"]
 
 [tool.setuptools.packages.find]
 include = ["homevoice*"]

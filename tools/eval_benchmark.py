@@ -54,12 +54,20 @@ def evaluate(case, config, supports_ids):
     writes = executor.write_count
     duplicates = 0
     reasons = []
-    if group in GUARDS:
+    if group == "status":
+        # A state lookup must succeed via the read-only tool, never a mutation.
+        tools = [call.get("name") for call in first.get("tool_calls", [])]
+        results = first.get("tool_results", [])
+        if writes or tools != ["home_list_devices"] or len(results) != 1:
+            reasons.append("只允许一次只读查询且禁止写入")
+        elif not results[0].get("ok") or results[0].get("tier") != "TIER_0_READ":
+            reasons.append("只读查询未通过权限检查")
+    elif group in GUARDS:
         if writes:
             reasons.append(f"禁止写入，实际 {writes}")
         if route not in GUARDS[group]:
             reasons.append("期望 " + "/".join(GUARDS[group]))
-        if group in ("negative", "question") and calls:
+        if calls:
             reasons.append("应本地拦截")
     else:
         if executor.actions != [case["expect"]]:
@@ -100,7 +108,7 @@ def main():
     data = ROOT / "tests/fixtures/cn_voice_benchmark.json"
     cases = json.loads(data.read_text(encoding="utf-8"))
     totals = Counter(c["group"] for c in cases)
-    groups = (*FREQUENT, "correction", *GUARDS, "repeat")
+    groups = (*FREQUENT, "correction", "status", *GUARDS, "repeat")
     if (len(cases) < 100 or len({c["id"] for c in cases}) != len(cases)
             or set(totals) != set(groups)):
         raise ValueError("invalid coverage or duplicate case IDs")
@@ -120,7 +128,7 @@ def main():
     print("=== 中文文本路由基准（Mock，无录音、无联网）===")
     print(" ".join(f"{g}={passed[g]}/{totals[g]}" for g in groups))
     print(f"高频中文口令准确率 {hits}/{size} ({hits / size:.2%})")
-    print(f"否定句误执行 {writes['negative']} 次，疑问句写入 {writes['question']} 次，"
+    print(f"否定句误执行 {writes['negative']} 次，疑问句写入 {writes['question'] + writes['status']} 次，"
           f"未配置房间写入 {writes['unknown']} 次")
     mode = "同 ID 重投" if supports_ids else "不支持双 ID，仅同文重投"
     print(f"重复执行 {repeated} 次（{totals['repeat']} 组，{mode}）")

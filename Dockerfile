@@ -9,13 +9,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 COPY pyproject.toml README.md ./
 COPY homevoice ./homevoice
-COPY examples ./examples
+COPY examples/demo.json examples/alternate.json examples/jarvis.example.json ./examples/
 
 RUN useradd --create-home --shell /usr/sbin/nologin homevoice \
     && mkdir -p /data \
-    && chown -R homevoice:homevoice /app /data
+    && chown homevoice:homevoice /data
 
 USER homevoice
 EXPOSE 18780
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 CMD ["python", "-c", "import os,socket; socket.create_connection(('127.0.0.1',int(os.environ['HOMEVOICE_PORT'])),timeout=3).close()"]
 
 CMD ["python", "-X", "utf8", "-m", "homevoice.gateway_server"]
