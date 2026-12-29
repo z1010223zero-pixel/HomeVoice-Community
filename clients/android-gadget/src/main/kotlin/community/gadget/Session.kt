@@ -138,10 +138,18 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
         face(Face.LISTENING)
     }
 
-    fun telemetry(percent: Int, temp: Int, charging: Boolean) {
-        if (hub && ready) send(obj("type" to "device_telemetry", "v" to 1,
-            "battery_pct" to percent, "temp_c" to temp / 10.0, "charging" to charging,
-            "uptime_s" to elapsedRealtime() / 1000))
+    fun telemetry(present: Boolean, percent: Int, temp: Int?, charging: Boolean) {
+        if (!hub || !ready) return
+        val payload = obj(
+            "type" to "device_telemetry",
+            "v" to 1,
+            "battery_present" to present,
+            "charging" to charging,
+            "uptime_s" to elapsedRealtime() / 1000
+        )
+        if (present && percent >= 0) payload.put("battery_pct", percent)
+        if (present && temp != null) payload.put("temp_c", temp / 10.0)
+        send(payload)
     }
 
     fun action(card: Card, approve: Boolean, code: String) {

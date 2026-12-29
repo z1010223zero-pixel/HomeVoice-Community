@@ -27,7 +27,7 @@
     - `0x01`：上行音频帧（Gadget → Gateway）
     - `0x02`：下行音频帧（Gateway → Gadget）
     - 默认推荐格式：**Opus**（16kHz、单声道、20ms/60ms 帧长），低带宽适配 Wi-Fi 环境；局域网调试允许协商 `pcm_s16le`（16kHz、单声道）。
-    - **下行 `pcm_s16le` 分帧与状态顺序**：当网关通过 `GadgetRealtimeBridge`（默认 `HOMEVOICE_GADGET_BRIDGE=auto`，可设为 `off` 关闭）桥接 `REALTIME_DUPLEX` 大脑时，服务端会自动将异频 PCM（如 24kHz → 16kHz）重采样并严格按 `20ms`（`0x02` + `640` 字节，总长 **`641` 字节**）切帧下发；轮次结束（`turn_complete` / `tts_finished`）时尾帧补零对齐到固定帧长。同时，网关保证在首帧下行音频之前先发送 `avatar_state: "speaking"`，以确保终端在打断后正确解除静音状态。
+    - **下行 `pcm_s16le` 分帧与状态顺序**：当网关通过 `GadgetRealtimeBridge`（默认 `HOMEVOICE_GADGET_BRIDGE=auto`，可设为 `off` 关闭）桥接 `REALTIME_DUPLEX` 大脑时，服务端会自动将异频单声道 PCM（如 Gemini `rate=24000` 及 Doubao 二进制 `MSG_AUDIO_ONLY_RESPONSE` 未带头时默认推断的 `24000Hz`）重采样并严格按 `20ms`（`0x02` + `640` 字节，总长 **`641` 字节**）切帧下发；轮次结束（`turn_complete` / `tts_finished`）时尾帧补零对齐到固定帧长，`EVENT_CHAT_TTS_CANCEL`（`359`）则直接丢弃缓冲不补帧。同时，网关保证在首帧下行音频之前先发送 `avatar_state: "speaking"`，以确保终端在打断后正确解除静音状态。
     - **屏幕确认辅助通道绑定**：网关支持通过 `HOMEVOICE_SCREEN_ALERT_DEVICE=<device_id>`（或 CLI `--screen-alert-device`）在带屏终端弹出 Tier-2 确认卡（出于防窥考虑，卡片**不含** 6 位验证码）。该通道作为**辅助通知**与主告警通道（Webhook/Telegram）配合：当 `allow_inline_demo_confirm=false` 时，必须由携带验证码的主告警通道投递成功才进入 `202 pending_confirm`，主通道未配置或失败时即使屏幕在线仍严格 fail-closed 返回 `503`。
 
 ### 2.2 生态输入适配层（规划）
@@ -119,7 +119,7 @@
 | `barge_in` | 端侧检测到用户插话打断 | `session_id`, `turn_id`, `reason` |
 | `vision_frame` | 响应显式视觉请求的单帧图像上报 | `session_id`, `turn_id`, `mime`, `data_b64`, `trigger` |
 | `ui_action` | 用户在设备上点击交互卡片按钮（含 Tier-2 二次确认） | `card_id`, `action`, `confirm_id`, `approve`, `code` |
-| `device_telemetry` | 低频设备健康状态上报（电量、温度、防鼓包告警） | `battery_pct`, `temp_c`, `charging`, `uptime_s` |
+| `device_telemetry` | 低频设备健康状态上报（电量、温度、防鼓包告警） | `battery_present`（可选）, `battery_pct`（可选）, `temp_c`（可选）, `charging`, `uptime_s` |
 | `tool_result` | 执行 `tool_invoke` 后的结构化结果回传 | `call_id`, `ok`, `result`, `error` |
 
 ### `ui_action` 示例（用户在带屏旧手机上确认或拒绝 Tier-2 操作）

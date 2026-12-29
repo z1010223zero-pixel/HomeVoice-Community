@@ -11,8 +11,15 @@ data class Budget(val animation: Boolean, val vision: Boolean, val heavyWake: Bo
     fun limited(low: Boolean) = if (low) Budget(false, false, false) else this
 }
 
-fun alarm(percent: Int, tempTenths: Int, plugged: Boolean) = when {
-    tempTenths >= 420 -> "温度偏高 · 暂停充电并检查设备"
+fun batteryStatus(present: Boolean, percent: Int, tempTenths: Int?): String {
+    if (!present || percent < 0) return "无电池传感器"
+    val tempText = if (tempTenths == null) "温度未知" else "${tempTenths / 10.0}°C"
+    return "$percent% · $tempText"
+}
+
+fun alarm(percent: Int, tempTenths: Int?, plugged: Boolean, present: Boolean = true) = when {
+    !present || percent < 0 -> ""
+    tempTenths != null && tempTenths >= 420 -> "温度偏高 · 暂停充电并检查设备"
     plugged && percent >= 100 -> "电量已满 · 请检查长期供电"
     else -> ""
 }

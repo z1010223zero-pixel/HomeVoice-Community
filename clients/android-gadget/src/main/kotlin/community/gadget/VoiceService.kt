@@ -15,8 +15,9 @@ object Station {
     var starts = 0
     var failures = 0
     var bootRestored = false
+    var hasBattery = false
     var pct = -1
-    var temp = 0
+    var temp: Int? = null
     var plugged = false
     val since = elapsedRealtime()
     private val cpu = android.os.Process.getElapsedCpuTime()
@@ -35,7 +36,7 @@ object Station {
             "3 重启恢复入口 ${if (bootRestored) "已打开" else "待测"}",
             "4 AEC ${active?.aec ?: "未连接"} · 打断延迟待测",
             "5 会话启动 $starts · 异常 $failures · 20轮切换待测",
-            "6 电量 $pct% · ${temp / 10.0}°C · 插电 $plugged · 每小时变化待测",
+            "6 ${batteryStatus(hasBattery, pct, temp)} · 插电 $plugged · 每小时变化待测",
             "7 RSS $rss · 进程均值 %.1f%% 单核 · 空闲基线待测".format(usage),
             "8 API ${Build.VERSION.SDK_INT} · ROM 保活待测"
         ).joinToString("\n")
@@ -97,7 +98,7 @@ class VoiceService : Service() {
     private val monitor = object : Runnable {
         override fun run() {
             battery()
-            Station.active?.telemetry(Station.pct, Station.temp, Station.plugged)
+            Station.active?.telemetry(Station.hasBattery, Station.pct, Station.temp, Station.plugged)
             timer.postDelayed(this, 60000)
         }
     }
@@ -120,9 +121,26 @@ class VoiceService : Service() {
 }
 
 fun Context.battery() {
-    val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return
-    Station.pct = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100 /
-        b.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-    Station.temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
+    val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: run {
+        Station.hasBattery = false
+        Station.pct = -1
+        Station.temp = null
+        Station.plugged = false
+        return
+    }
+    val present = b.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
+    val level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+    val scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+    val rawTemp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+    if (!present || level < 0 || scale <= 0) {
+        Station.hasBattery = false
+        Station.pct = -1
+        Station.temp = null
+        Station.plugged = false
+        return
+    }
+    Station.hasBattery = true
+    Station.pct = (level * 100 / scale).coerceIn(0, 100)
+    Station.temp = if (rawTemp == Int.MIN_VALUE) null else rawTemp
     Station.plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
 }

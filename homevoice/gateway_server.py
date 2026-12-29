@@ -258,7 +258,7 @@ async function sendPush() {
     headers: authHeaders({'Content-Type': 'application/json'}),
     body: JSON.stringify(payload)
   });
-  const d = await r.json();
+  const d = await r.json().catch(() => ({}));
   addMsg('主动推送', `${r.status} · ${d.device_id || d.error || ''}`, r.ok ? 'local' : 'block', JSON.stringify(d));
   document.getElementById('pushText').value = '';
   refreshHealth();

@@ -64,5 +64,12 @@ class ProtocolTest {
         assertEquals("", alarm(100, 300, false))
         assertTrue(alarm(100, 300, true).isNotEmpty())
         assertTrue(alarm(50, 420, false).isNotEmpty())
+        assertEquals("", alarm(0, 0, true, present = false))
+        assertEquals("", alarm(100, 450, true, present = false))
+        assertEquals("", alarm(50, null, false, present = true))
+        assertEquals("无电池传感器", batteryStatus(false, -1, null))
+        assertEquals("无电池传感器", batteryStatus(false, 0, 0))
+        assertEquals("0% · 0.0°C", batteryStatus(true, 0, 0))
+        assertEquals("50% · 温度未知", batteryStatus(true, 50, null))
     }
 }
