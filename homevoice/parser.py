@@ -134,7 +134,7 @@ def parse(
 ) -> tuple[str, str | None, str | None]:
     """Allow one explicit action on one uniquely configured device."""
     text = text.strip()
-    intent = re.sub(r"开心|开个?玩笑|开始|开会|开车|关于|关系|关心|玄关", "", text)
+    intent = _CHAT_MASK.sub("", text)
     if "开" not in intent and "关" not in intent:
         return "chat", None, None
     if _NEGATIVE.search(text):
