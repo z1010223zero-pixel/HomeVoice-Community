@@ -7,6 +7,7 @@ import os
 import urllib.error
 import urllib.request
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 TransportFn = Callable[[str, dict[str, Any], dict[str, str], float], tuple[int, str]]
 
@@ -65,7 +66,7 @@ class WebhookAlertSender:
         self._transport = transport or _default_transport
 
     def __call__(self, alert_payload: dict[str, Any]) -> bool:
-        if not self.url:
+        if not self.url or urlparse(self.url).scheme not in ("http", "https"):
             return False
         body = {
             "event": "homevoice.tier2_confirm",

@@ -218,12 +218,13 @@ def validate_gateway_security(
     allow_unauthenticated_mock_demo: bool = False,
 ) -> None:
     """Enforce production isolation and refuse unsafe unauthenticated binds."""
-    if executor_name == "homeassistant" and allow_inline_demo_confirm:
+    normalized_exec = executor_name.strip().lower()
+    if normalized_exec == "homeassistant" and allow_inline_demo_confirm:
         raise ValueError(
             "allow_inline_demo_confirm must be false when executor is homeassistant (fail-closed)"
         )
     if not _is_loopback_host(host) and not api_token.strip():
-        if executor_name == "mock" and allow_unauthenticated_mock_demo:
+        if normalized_exec == "mock" and allow_unauthenticated_mock_demo:
             return
         raise ValueError(
             "HOMEVOICE_API_TOKEN is required when binding to a non-loopback host "

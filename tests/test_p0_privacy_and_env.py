@@ -18,15 +18,17 @@ class PrivacyDotenvAndAlertsTests(unittest.TestCase):
             root = Path(tmp)
             fake_ip = "192" + ".168.1.99"
             fake_sk = "sk" + "-" + ("A" * 24)
+            fake_sk_proj = "sk" + "-proj-" + ("B" * 24)
             fake_model = "\u8363\u8000" + "8"
             (root / "sample.txt").write_text(
-                f"host={fake_ip}\nkey={fake_sk}\ndevice={fake_model}\n",
+                f"host={fake_ip}\nkey={fake_sk}\nproj={fake_sk_proj}\ndevice={fake_model}\n",
                 encoding="utf-8",
             )
             findings = scan_repository(root, use_git=False)
             rules = {item[2] for item in findings}
             self.assertIn("private_ipv4", rules)
             self.assertIn("secret_openai_key", rules)
+            self.assertEqual(sum(1 for item in findings if item[2] == "secret_openai_key"), 2)
             self.assertIn("personal_device_model", rules)
             # Secrets must be redacted in findings output.
             for _, _, rule, snippet in findings:
@@ -40,22 +42,25 @@ class PrivacyDotenvAndAlertsTests(unittest.TestCase):
                 "# comment\n"
                 "HV_TEST_NEW=hello # inline comment\n"
                 'HV_TEST_QUOTED="line1\\nline2"\n'
+                'HV_TEST_BSLASH="a\\\\nb"\n'
+                'HV_TEST_QCOMMENT="val" # trailing\n'
                 "export HV_TEST_EXISTING=from_file\n",
                 encoding="utf-8",
             )
             with patch.dict(os.environ, {"HV_TEST_EXISTING": "from_env"}, clear=False):
-                os.environ.pop("HV_TEST_NEW", None)
-                os.environ.pop("HV_TEST_QUOTED", None)
+                for k in ("HV_TEST_NEW", "HV_TEST_QUOTED", "HV_TEST_BSLASH", "HV_TEST_QCOMMENT"):
+                    os.environ.pop(k, None)
                 load_dotenv_file(env_file)
                 self.assertEqual(os.environ["HV_TEST_NEW"], "hello")
                 self.assertEqual(os.environ["HV_TEST_QUOTED"], "line1\nline2")
+                self.assertEqual(os.environ["HV_TEST_BSLASH"], r"a\nb")
+                self.assertEqual(os.environ["HV_TEST_QCOMMENT"], "val")
                 self.assertEqual(os.environ["HV_TEST_EXISTING"], "from_env")
 
                 load_dotenv_file(env_file, override=True)
                 self.assertEqual(os.environ["HV_TEST_EXISTING"], "from_file")
-                os.environ.pop("HV_TEST_NEW", None)
-                os.environ.pop("HV_TEST_QUOTED", None)
-                os.environ.pop("HV_TEST_EXISTING", None)
+                for k in ("HV_TEST_NEW", "HV_TEST_QUOTED", "HV_TEST_BSLASH", "HV_TEST_QCOMMENT", "HV_TEST_EXISTING"):
+                    os.environ.pop(k, None)
 
     def test_webhook_and_telegram_alert_senders(self):
         payload = {"confirm_id": "cid1", "code": "123456", "action": "ha.control", "tier": "TIER_2_HIGH_RISK", "params": {"entity_id": "switch.aquarium_heater", "service": "turn_on"}}
@@ -71,6 +76,9 @@ class PrivacyDotenvAndAlertsTests(unittest.TestCase):
 
         err_hook = WebhookAlertSender("https://example.invalid/hook", transport=boom)
         self.assertFalse(err_hook(payload))
+
+        bad_scheme = WebhookAlertSender("file:///etc/passwd", transport=lambda u, p, h, t: (200, "ok"))
+        self.assertFalse(bad_scheme(payload))
 
         tg = TelegramAlertSender("123456:fake_token", "999", transport=lambda u, p, h, t: (200, '{"ok": true}'))
         self.assertTrue(tg(payload))

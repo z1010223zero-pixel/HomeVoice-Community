@@ -65,6 +65,28 @@ class JarvisOrchestratorTests(unittest.TestCase):
             ("客厅灯色温调到4000K行吗", "clarify"),
             ("把客厅空调调到26度好不好？", "clarify"),
             ("打开客厅灯然后关灯", "clarify"),
+            # Read-only query mixing bypass regressions (from blind audit)
+            ("查看客厅灯状态，不要亮度50%", "reject"),
+            ("查一下客厅灯，亮度50%可以吗", "clarify"),
+            ("客厅灯状态怎么样，亮度50%行不行", "clarify"),
+            ("查一下客厅灯，别让亮度50%", "reject"),
+            ("状态怎么样，别把客厅灯亮度变到50%", "reject"),
+            ("客厅灯亮度50%可以吗状态怎么样", "clarify"),
+            ("客厅灯亮度50%多少度", "clarify"),
+            ("查看客厅灯状态，不要亮一点", "reject"),
+            ("状态怎么样，不要制冷", "reject"),
+            ("卧室灯亮度50%状态怎么样", "clarify"),
+            ("客厅灯状态怎么样，色温4000K行吗", "clarify"),
+            ("查看电视状态，别换频道", "reject"),
+            # Multi-step, conditional, choice & 变亮/变暗 regressions (from blind audit)
+            ("把客厅灯亮度调到50%然后客厅空调调到25度", "clarify"),
+            ("客厅灯亮度先调到50%再调到80%", "clarify"),
+            ("客厅灯亮度调到50%还是60%", "clarify"),
+            ("客厅灯亮度调到50%或者60%", "clarify"),
+            ("如果回家了把客厅灯亮度调到50%", "clarify"),
+            ("以后把客厅灯亮度调到50%", "clarify"),
+            ("客厅灯不要变亮", "reject"),
+            ("客厅灯别变暗", "reject"),
         ]
         rogue_exec = MockHomeExecutor(self.config.devices)
         rogue_jarvis = JarvisOrchestrator(self.config, rogue_exec, _RogueBrain())
@@ -137,6 +159,8 @@ class JarvisOrchestratorTests(unittest.TestCase):
             self.jarvis.handle_text("关闭客厅灯", session_id="s1", turn_id="t1")
         with self.assertRaises(TurnConflictError):
             self.jarvis.handle_text("打开客厅灯", uncertain=True, session_id="s1", turn_id="t1")
+        with self.assertRaises(TurnConflictError):
+            self.jarvis.handle_text("", session_id="s1", turn_id="t1")
 
         # Once a session hands off to the brain, subsequent turns stay owned by the brain.
         handed = self.jarvis.handle_text("讲个笑话", session_id="s1", turn_id="t2")

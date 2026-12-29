@@ -30,7 +30,7 @@ def _build_rules() -> list[tuple[str, re.Pattern[str]]]:
     home_unix = "/" + "ho" + r"me/[A-Za-z0-9._-]+"
     users_mac = "/" + "Us" + r"ers/[A-Za-z0-9._-]+"
     users_win = r"[A-Za-z]:\\Us" + r"ers\\[A-Za-z0-9._-]+"
-    openai_sk = r"\bsk" + r"-[A-Za-z0-9]{20,}"
+    openai_sk = r"\bsk" + r"-[A-Za-z0-9_-]{20,}"
     google_key = r"\bAI" + r"za[A-Za-z0-9_-]{25,}"
     gh_pat = r"\bgh" + r"p_[A-Za-z0-9]{20,}"
     jwt_tok = r"\bey" + r"J[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"

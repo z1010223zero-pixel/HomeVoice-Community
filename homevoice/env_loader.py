@@ -3,23 +3,30 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
+
+_DOUBLE_QUOTE_ESC = re.compile(r'\\([nrt"\\])')
+_ESC_MAP = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 
 
 def _parse_value(raw: str) -> str:
     value = raw.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+    if value and value[0] in ("'", '"'):
         quote = value[0]
-        inner = value[1:-1]
-        if quote == '"':
-            return (
-                inner.replace(r"\n", "\n")
-                .replace(r"\r", "\r")
-                .replace(r"\t", "\t")
-                .replace(r"\"", '"')
-                .replace(r"\\", "\\")
-            )
-        return inner
+        i = 1
+        while i < len(value):
+            ch = value[i]
+            if quote == '"' and ch == "\\" and i + 1 < len(value):
+                i += 2
+                continue
+            if ch == quote:
+                inner = value[1:i]
+                if quote == '"':
+                    return _DOUBLE_QUOTE_ESC.sub(lambda m: _ESC_MAP[m.group(1)], inner)
+                return inner
+            i += 1
+        return value
     # Strip trailing inline comment only when preceded by whitespace.
     for idx, ch in enumerate(value):
         if ch == "#" and idx > 0 and value[idx - 1].isspace():

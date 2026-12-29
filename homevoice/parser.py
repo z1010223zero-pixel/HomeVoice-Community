@@ -20,15 +20,24 @@ _UNCERTAIN = re.compile(
 )
 _A_NOT_A_QUESTION = re.compile(r"好不好|行不行|能不能|可不可以|要不要|是不是|对不对|有没有")
 _GUARD_QUESTION = re.compile(
-    r"吗|么|呢|能否|是否|可以吗|行吗|好吗|行不行|好不好|能不能|可不可以|要不要|是不是|如何|好么|行么|[?？]"
+    r"吗|么|呢|能否|是否|可以吗|行吗|好吗|行不行|好不好|能不能|可不可以|要不要|是不是|如何|好么|行么|多少度|[?？]"
+)
+_GUARD_MULTI_OR_COND = re.compile(
+    r"如果|要是|假如|等到|以后|之后|然后|同时|并且|以及|或者|还是|顺便|先.{0,12}再|再"
 )
 _CHAT_MASK = re.compile(r"开心|开个?玩笑|开始|开会|开车|关于|关系|关心|玄关|开着|关着|开了吗|关了吗")
 _CONTROL_INTENT = re.compile(
-    r"开|关|亮度|调亮|调暗|亮一点|暗一点|色温|暖光|冷光|白光|黄光|开尔文|kelvin|"
+    r"开|关|亮度|调亮|调暗|变亮|变暗|亮一点|暗一点|亮些|暗些|色温|暖光|冷光|白光|黄光|开尔文|kelvin|"
     r"温度|调高|调低|调到|调至|设为|设定|升高|降低|制冷|制热|除湿|送风|"
     r"\d{1,2}\s*度|[一二三四五六七八九十两]+\s*度|"
     r"红外|换台|频道|音量|静音|解锁|开锁|上锁|断电|通电|停止|暂停|启动|加热|降温|升温",
     re.IGNORECASE,
+)
+_CONTROL_MUTATION = re.compile(
+    r"调|设|改|打开|关闭|关掉|关上|解锁|开锁|上锁|断电|通电|换台|频道|音量|静音|暂停|停止|启动|"
+    r"加热|降温|升温|变亮|变暗|调亮|调暗|亮一点|暗一点|亮些|暗些|暖光|冷光|白光|黄光|"
+    r"制冷|制热|除湿|送风|\d{1,3}\s*%|\d{1,2}\s*度|[一二三四五六七八九十两]+\s*度|\d{4}\s*[kK]|"
+    r"亮度|色温"
 )
 _READ_ONLY_QUERY = re.compile(r"状态|查一下|查看|怎么样|开着吗|关着吗|多少度|几点|列表|有哪些")
 _ROOMS_ORDERED = (
@@ -74,12 +83,6 @@ def guard_control_intent(
     if not _has_control_intent(cleaned, aliases):
         return "pass", None
 
-    # Pure read-only status queries without action verbs pass through for reading state.
-    if _READ_ONLY_QUERY.search(cleaned) and not re.search(
-        r"调|设|改|打开|关闭|关掉|关上|解锁|开锁|上锁|断电|通电|换台|静音|暂停|停止|启动|加热", cleaned
-    ):
-        return "pass", None
-
     # 1. Strip A-not-A interrogative patterns before negation check so phrases like
     #    "好不好" / "能不能" classify as clarify instead of reject.
     neg_target = _A_NOT_A_QUESTION.sub("", cleaned)
@@ -92,16 +95,25 @@ def guard_control_intent(
     if _NEGATIVE.search(symptom_stripped):
         return "reject", "negation_detected"
 
-    # 3. Tentative or interrogative phrasing with control intent asks for clarification.
-    if _GUARD_QUESTION.search(cleaned):
-        return "clarify", "question_with_control_intent"
-
-    # 4. Unconfigured rooms never fall back to another room's device.
+    # 3. Unconfigured rooms never fall back to another room's device.
     if configured_rooms is not None:
         rooms_set = set(configured_rooms)
         for room in extract_mentioned_rooms(cleaned):
             if room not in rooms_set and not any(room in alias for alias in aliases):
                 return "clarify", f"not_configured:{room}"
+
+    # 4. Only allow read-only status queries through when they carry no mutation verb/target,
+    #    no negation (checked above), and no unconfigured room (checked above).
+    if _READ_ONLY_QUERY.search(cleaned) and not _CONTROL_MUTATION.search(cleaned):
+        return "pass", None
+
+    # 5. Tentative/interrogative phrasing with control intent asks for clarification.
+    if _GUARD_QUESTION.search(cleaned):
+        return "clarify", "question_with_control_intent"
+
+    # 6. Multi-step, choice, or conditional phrasing with control intent asks for clarification.
+    if _GUARD_MULTI_OR_COND.search(cleaned):
+        return "clarify", "multi_step_or_conditional"
 
     return "pass", None
 

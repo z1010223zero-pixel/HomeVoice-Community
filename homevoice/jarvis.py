@@ -245,9 +245,15 @@ class JarvisOrchestrator:
         turn_id: str | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
-        if not isinstance(text, str) or not text.strip():
+        cleaned = text.strip() if isinstance(text, str) else ""
+        if not cleaned:
+            if turn_id is not None and isinstance(turn_id, str) and turn_id.strip():
+                sid = (session_id or "default").strip() or "default"
+                tid = turn_id.strip()
+                with self._lock:
+                    if (sid, tid) in self._turn_cache:
+                        raise TurnConflictError("turn_id already used with different request")
             return {"ok": False, "route": "invalid", "reply": "请输入有效的中文指令或问题。", "brain_calls": 0}
-        cleaned = text.strip()
 
         cache_key: tuple[str, str] | None = None
         stamp: tuple[bytes, bool] | None = None

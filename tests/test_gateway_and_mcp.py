@@ -4,7 +4,6 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import patch
 
 from homevoice.brains import create_brain
 from homevoice.executors import MockHomeExecutor
