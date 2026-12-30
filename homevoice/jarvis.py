@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
@@ -43,8 +44,27 @@ class JarvisOrchestrator:
         self._configured_rooms = frozenset(spec.room for spec in config.devices.values() if spec.room)
         self.brain_calls = 0
         self._lock = threading.Lock()
-        self._turn_cache: dict[tuple[str, str], tuple[tuple[bytes, bool], dict[str, Any]]] = {}
-        self._session_handed_off: set[str] = set()
+        self._max_turn_cache = 2048
+        self._max_handed_off_sessions = 1024
+        self._turn_cache: OrderedDict[tuple[str, str], tuple[tuple[bytes, bool], dict[str, Any]]] = OrderedDict()
+        self._session_handed_off: OrderedDict[str, None] = OrderedDict()
+
+    def _set_turn_cache(
+        self,
+        key: tuple[str, str],
+        stamp: tuple[bytes, bool],
+        value: dict[str, Any],
+    ) -> None:
+        self._turn_cache[key] = (stamp, value)
+        self._turn_cache.move_to_end(key)
+        while len(self._turn_cache) > self._max_turn_cache:
+            self._turn_cache.popitem(last=False)
+
+    def _mark_session_handed_off(self, session_id: str) -> None:
+        self._session_handed_off[session_id] = None
+        self._session_handed_off.move_to_end(session_id)
+        while len(self._session_handed_off) > self._max_handed_off_sessions:
+            self._session_handed_off.popitem(last=False)
 
     def reset_session(self, session_id: str) -> None:
         """Reset session ownership back to local-fast-capable mode."""
@@ -52,7 +72,7 @@ class JarvisOrchestrator:
         if not sid:
             return
         with self._lock:
-            self._session_handed_off.discard(sid)
+            self._session_handed_off.pop(sid, None)
 
     def execute_action(self, *, actor: str, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = dict(params) if isinstance(params, dict) else {}
@@ -186,6 +206,16 @@ class JarvisOrchestrator:
     def confirm_action(self, confirm_id: str, *, approve: Any, code: str, actor: str = "owner") -> dict[str, Any]:
         if type(approve) is not bool:
             return {"ok": False, "status": 400, "reason": "approve_must_be_boolean"}
+        if not self.policy.limiter.allow():
+            self.audit.append(
+                actor=actor,
+                action="confirm.resolve",
+                tier=Tier.TIER_2_HIGH_RISK,
+                outcome="rate_limited",
+                reason="rate limit exceeded",
+                params={"confirm_id": confirm_id},
+            )
+            return {"ok": False, "status": 429, "tier": Tier.TIER_2_HIGH_RISK.value, "reason": "rate_limit_exceeded"}
         ok, item, reason = self.confirms.consume(confirm_id, approve=approve, code=code)
         if not ok or item is None:
             self.audit.append(
@@ -276,7 +306,8 @@ class JarvisOrchestrator:
                     replayed["replayed"] = True
                     return replayed
                 # Reserve before dispatch so concurrent retries never double-execute.
-                self._turn_cache[cache_key] = (
+                self._set_turn_cache(
+                    cache_key,
                     stamp,
                     {
                         "ok": False,
@@ -298,7 +329,8 @@ class JarvisOrchestrator:
         except Exception:
             if cache_key is not None and stamp is not None:
                 with self._lock:
-                    self._turn_cache[cache_key] = (
+                    self._set_turn_cache(
+                        cache_key,
                         stamp,
                         {
                             "ok": False,
@@ -312,7 +344,7 @@ class JarvisOrchestrator:
 
         if cache_key is not None and stamp is not None:
             with self._lock:
-                self._turn_cache[cache_key] = (stamp, dict(result))
+                self._set_turn_cache(cache_key, stamp, dict(result))
         return result
 
     def _handle_text_inner(
@@ -459,7 +491,7 @@ class JarvisOrchestrator:
         with self._lock:
             self.brain_calls += 1
             if session_id is not None:
-                self._session_handed_off.add(session_id)
+                self._mark_session_handed_off(session_id)
         tools = HOMEVOICE_TOOLS if self.config.brain.allow_tools else []
         brain_actor = f"brain:{self.brain.name}"
         try:

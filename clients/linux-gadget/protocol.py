@@ -33,6 +33,7 @@ class Gadget:
         self.ready = self.muted = False
         self.dnd = True
         self.urgent = []
+        self._push_silenced = False
         self.state = "idle"
         self.turn = {}
         self.queue = deque(maxlen=100)
@@ -52,6 +53,7 @@ class Gadget:
         self.turn = dict(session_id=uuid.uuid4().hex, turn_id=uuid.uuid4().hex)
         self.queue.clear()
         self.muted = False
+        self._push_silenced = False
         self.state = "listening"
         self.mark("wake")
         return encode("wake_detected", **self.turn, keyword="manual", confidence=1.0)
@@ -117,6 +119,8 @@ class Gadget:
             if event["state"] not in ("idle", "listening", "thinking", "speaking", "alert"):
                 raise ValueError("unknown state")
             self.state = event["state"]
+            if self.state == "speaking" and self.turn and not self._push_silenced:
+                self.muted = False
         elif kind == "ui_card":
             self.show(event)
         elif kind == "proactive_push":
@@ -130,8 +134,10 @@ class Gadget:
                         event.get("source_agent") in self.urgent)
             self.muted = self.dnd and not override
             if self.muted:
+                self._push_silenced = True
                 self.queue.clear()
                 return "silent"
+            self._push_silenced = False
             self.state = "alert"
             return "alert"
         return kind

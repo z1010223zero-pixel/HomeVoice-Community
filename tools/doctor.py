@@ -159,6 +159,8 @@ def run_doctor(
         missing_ha = [k for k in ("HA_URL", "HA_TOKEN") if not _present(env, k)]
         if missing_ha:
             checks.append(_check("executor", "error", f"homeassistant missing {', '.join(missing_ha)}"))
+        elif not _valid_http_url(env.get("HA_URL", "")):
+            checks.append(_check("executor", "error", "HA_URL must use http:// or https:// with a valid host"))
         elif not has_primary_alert:
             checks.append(
                 _check(

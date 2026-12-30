@@ -60,6 +60,17 @@ class Protocol(unittest.TestCase):
                            push_id=str(i), respect_dnd=respect)
             self.assertEqual(self.g.receive(frame), expected)
             self.assertIsNone(self.g.receive(frame))
+        # DND must keep silent proactive pushes muted, while active-turn speaking unmutes after tts_stop.
+        self.g.wake()
+        self.g.receive(encode("tts_stop", **self.g.turn))
+        self.assertTrue(self.g.muted)
+        self.g.receive(encode("avatar_state", state="speaking"))
+        self.assertFalse(self.g.muted)
+        self.g.receive(encode("proactive_push", source_agent="other", priority="normal",
+                              push_id="dnd-keep", respect_dnd=True))
+        self.assertTrue(self.g.muted)
+        self.g.receive(encode("avatar_state", state="speaking"))
+        self.assertTrue(self.g.muted)
         self.g.reset()
         self.assertIsNone(self.g.card)
         self.assertFalse(self.g.ready)

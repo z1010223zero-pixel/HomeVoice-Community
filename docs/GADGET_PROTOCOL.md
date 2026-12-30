@@ -1,7 +1,7 @@
 # HomeVoice Gadget Wire Protocol (`v0.1` RFC 草案)
 
 > [!NOTE]
-> **状态：v0.1 协议草案（RFC，尚未实现）**。本文档定义 HomeVoice 面向物理硬件终端与薄网关之间的统一通信契约，供后续网关 WebSocket 接入、Linux 参考守护进程、旧安卓 Kiosk 客户端与 `xiaozhi` / `open-xiaoai` 协议适配器实现对齐。
+> **状态：v0.1 协议（网关、`clients/linux-gadget/` 与 `clients/android-gadget/` 已实现离线闭环，待真实云端实时 API 与真机硬件实测）**。本文档定义 HomeVoice 面向物理硬件终端与薄网关之间的统一通信契约。
 
 ---
 

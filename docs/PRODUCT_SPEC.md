@@ -2,7 +2,7 @@
 
 > 版本口径：与 `v0.2.0` 基线对齐后的目标规格书（2026-12-29）。本文档与 [`GADGET_PROTOCOL.md`](GADGET_PROTOCOL.md)、[`BACKLOG_AND_ROADMAP.md`](BACKLOG_AND_ROADMAP.md) 共同作为唯一真相源。
 >
-> **状态声明**：当前代码基线（`v0.2.0`）尚未通过全部 P0 安全整改（轨道 S）。**在 P0 清零前严禁接入真实 Home Assistant 生产设备**；但轨道 G 的纯 Gadget 协议与端侧原型开发不受此阻断。
+> **状态声明**：轨道 S（`P0-1` ~ `P0-5`）代码与离线回归单测已闭环，但**尚未在真实 Home Assistant 生产环境与真机硬件上完成联调**。接入真实 HA 前请务必运行 `python3 -X utf8 tools/doctor.py`、配置 `HOMEVOICE_API_TOKEN`、关闭 `allow_inline_demo_confirm` 并配置 Webhook / Telegram 主告警通道。
 
 ---
 

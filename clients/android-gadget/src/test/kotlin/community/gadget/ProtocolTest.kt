@@ -72,4 +72,14 @@ class ProtocolTest {
         assertEquals("0% · 0.0°C", batteryStatus(true, 0, 0))
         assertEquals("50% · 温度未知", batteryStatus(true, 50, null))
     }
+
+    @Test fun certPin() {
+        val hex = "0123456789abcdef".repeat(4)
+        assertEquals("", normalizeCertPin("   "))
+        assertEquals(hex.uppercase(), normalizeCertPin(hex))
+        assertEquals(hex.uppercase(), normalizeCertPin(hex.chunked(2).joinToString(":")))
+        assertEquals(hex.uppercase(), normalizeCertPin(hex.chunked(4).joinToString(" ")))
+        assertTrue(runCatching { normalizeCertPin("abcd") }.isFailure)
+        assertTrue(runCatching { normalizeCertPin("z".repeat(64)) }.isFailure)
+    }
 }

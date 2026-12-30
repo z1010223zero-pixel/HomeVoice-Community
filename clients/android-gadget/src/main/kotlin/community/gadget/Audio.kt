@@ -7,7 +7,7 @@ import java.util.concurrent.ArrayBlockingQueue
 import kotlin.concurrent.thread
 
 class Audio(private val rate: Int, private val fail: () -> Unit) {
-    private val out = ArrayBlockingQueue<Pair<Long, ByteArray>>(64)
+    private val out = ArrayBlockingQueue<Pair<Long, ByteArray>>(256)
     private val lock = Any()
     @Volatile private var active = true
     @Volatile private var epoch = 0L
@@ -49,7 +49,11 @@ class Audio(private val rate: Int, private val fail: () -> Unit) {
 
     fun play(bytes: ByteArray) {
         if (bytes.isEmpty() || bytes.size > 262144 || bytes.size % 2 != 0) return
-        if (!out.offer(epoch to bytes)) fail()
+        val item = epoch to bytes
+        if (!out.offer(item)) {
+            out.poll()
+            out.offer(item)
+        }
     }
 
     fun flush() = synchronized(lock) {

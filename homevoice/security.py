@@ -207,8 +207,10 @@ class ConfirmationItem:
 class ConfirmationStore:
     """Single-use, TTL-bounded confirmation store with strict boolean approval."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_attempts: int = 5) -> None:
         self._items: dict[str, ConfirmationItem] = {}
+        self._attempts: dict[str, int] = {}
+        self.max_attempts = max(1, int(max_attempts))
         self._lock = threading.Lock()
 
     def create(self, actor: str, action: str, params: dict[str, Any], ttl_sec: float = 60.0) -> ConfirmationItem:
@@ -232,6 +234,7 @@ class ConfirmationStore:
         expired = [cid for cid, entry in self._items.items() if entry.expires_at <= now]
         for cid in expired:
             del self._items[cid]
+            self._attempts.pop(cid, None)
 
     def consume(self, confirm_id: str, *, approve: Any, code: str) -> tuple[bool, ConfirmationItem | None, str]:
         if type(approve) is not bool:
@@ -248,8 +251,15 @@ class ConfirmationStore:
             if item is None:
                 return False, None, "not_found_or_expired"
             if not secrets.compare_digest(item.code, code):
+                attempts = self._attempts.get(confirm_id, 0) + 1
+                if attempts >= self.max_attempts:
+                    del self._items[confirm_id]
+                    self._attempts.pop(confirm_id, None)
+                    return False, None, "max_attempts_exceeded"
+                self._attempts[confirm_id] = attempts
                 return False, None, "code_mismatch"
             del self._items[confirm_id]
+            self._attempts.pop(confirm_id, None)
         if not approve:
             return False, item, "rejected_by_user"
         return True, item, "approved"
@@ -319,18 +329,18 @@ class AuditLog:
             }
             entry_hash = self._compute_hash(base)
             entry = {**base, "entry_hash": entry_hash}
-            self._entries.append(entry)
-            self._last_hash = entry_hash
             if self.path is not None:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
-                with self.path.open("a", encoding="utf-8") as handle:
-                    handle.write(line)
                 if os.name == "posix":
-                    try:
-                        os.chmod(self.path, 0o600)
-                    except OSError:
-                        pass
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                        handle.write(line)
+                else:
+                    with self.path.open("a", encoding="utf-8") as handle:
+                        handle.write(line)
+            self._entries.append(entry)
+            self._last_hash = entry_hash
             return dict(entry)
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -411,12 +421,19 @@ class SecurityPolicy:
             if not entity_id.startswith("climate.") or "temperature" not in params:
                 return PolicyDecision(False, Tier.TIER_X_FORBIDDEN, "set_temperature requires climate entity and integer temperature")
 
+        if service == "send_command" and not entity_id.startswith("remote."):
+            return PolicyDecision(False, Tier.TIER_X_FORBIDDEN, "send_command requires remote entity")
+
         if "brightness_pct" in params:
+            if not entity_id.startswith("light."):
+                return PolicyDecision(False, Tier.TIER_X_FORBIDDEN, "brightness_pct requires light entity")
             pct = params["brightness_pct"]
             if type(pct) is not int or not (1 <= pct <= 100):
                 return PolicyDecision(False, Tier.TIER_X_FORBIDDEN, "brightness_pct must be an integer in 1..100")
 
         if "kelvin" in params:
+            if not entity_id.startswith("light."):
+                return PolicyDecision(False, Tier.TIER_X_FORBIDDEN, "kelvin requires light entity")
             kelvin = params["kelvin"]
             if type(kelvin) is not int or not (2700 <= kelvin <= 6500):
                 return PolicyDecision(False, Tier.TIER_X_FORBIDDEN, "kelvin must be an integer in 2700..6500")

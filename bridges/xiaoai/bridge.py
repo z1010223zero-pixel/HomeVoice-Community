@@ -37,6 +37,22 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _has_tier2_or_code(data):
+    if not isinstance(data, dict):
+        return False
+    if data.get("pending_confirm") or data.get("code"):
+        return True
+    action_result = data.get("action_result")
+    if isinstance(action_result, dict) and (action_result.get("pending_confirm") or action_result.get("code")):
+        return True
+    tool_results = data.get("tool_results")
+    if isinstance(tool_results, list):
+        for item in tool_results:
+            if isinstance(item, dict) and (item.get("pending_confirm") or item.get("code")):
+                return True
+    return False
+
+
 def ask(origin, credential, text, session, turn):
     payload = json.dumps({"session_id": session, "turn_id": turn, "text": text}).encode()
     req = Request(origin.rstrip("/") + "/v1/chat", data=payload, method="POST", headers={
@@ -45,7 +61,7 @@ def ask(origin, credential, text, session, turn):
         data = json.loads(response.read(65536))
     reply = data.get("reply")
     if (data.get("ok") is not True or not isinstance(reply, str) or not reply.strip()
-            or data.get("pending_confirm") or data.get("code") or credential in reply):
+            or _has_tier2_or_code(data) or credential in reply):
         return None
     return reply[:300]
 
