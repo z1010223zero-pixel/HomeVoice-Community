@@ -7,6 +7,7 @@ import gzip
 import json
 import os
 import struct
+import zlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
@@ -122,6 +123,20 @@ def encode_realtime_frame(
     return b"".join(parts)
 
 
+MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024
+
+
+def _decompress_gzip_limited(raw_body: bytes, *, max_bytes: int = MAX_DECOMPRESSED_BYTES) -> bytes:
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = decomp.decompress(raw_body, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise ValueError("compressed payload too large")
+    tail = decomp.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ValueError("compressed payload too large")
+    return out + tail
+
+
 def decode_realtime_frame(data: bytes) -> dict[str, Any]:
     """Decode a Volcengine v3 Realtime binary WebSocket frame."""
     if len(data) < 4:
@@ -171,7 +186,7 @@ def decode_realtime_frame(data: bytes) -> dict[str, Any]:
     if offset + payload_size > len(data):
         raise ValueError("truncated payload body")
     raw_body = data[offset : offset + payload_size]
-    body = gzip.decompress(raw_body) if compression == COMPRESS_GZIP else raw_body
+    body = _decompress_gzip_limited(raw_body) if compression == COMPRESS_GZIP else raw_body
 
     payload: Any = body
     if serialization == SERIAL_JSON and body:

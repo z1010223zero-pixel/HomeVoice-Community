@@ -62,6 +62,21 @@ class SpeakerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(req.full_url, "https://example.invalid/v1/chat")
             self.assertEqual(json.loads(req.data)["turn_id"], "t")
 
+            # Brain-path nested pending_confirm/code must NEVER be spoken aloud.
+            res.read.return_value = json.dumps({
+                "ok": True,
+                "reply": "需要二次确认",
+                "tool_results": [{"pending_confirm": True, "code": "123456"}],
+            }).encode()
+            self.assertIsNone(ask("https://example.invalid", "tok", "q", "s", "t2"))
+
+            res.read.return_value = json.dumps({
+                "ok": True,
+                "reply": "需要二次确认",
+                "action_result": {"pending_confirm": True},
+            }).encode()
+            self.assertIsNone(ask("https://example.invalid", "tok", "q", "s", "t3"))
+
     def test_blank_template_rejected(self):
         with self.assertRaises(ValueError):
             config(Path(__file__).with_name(".env.example"))

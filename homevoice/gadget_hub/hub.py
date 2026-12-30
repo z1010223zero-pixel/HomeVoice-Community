@@ -31,6 +31,7 @@ from .protocol import (
     parse_hello,
     parse_push_request,
 )
+from .realtime_bridge import pcm_frame_bytes
 from .ws_transport import OPCODE_BINARY, OPCODE_TEXT, WebSocketConnection, WebSocketProtocolError
 
 AudioHandler = Callable[["ConnectedGadget", bytes], bytes | None]
@@ -517,7 +518,15 @@ class GadgetHub:
         try:
             gadget.send_json(build_proactive_push(req))
             if audio_bytes is not None:
-                gadget.send_audio(audio_bytes)
+                frame_size = pcm_frame_bytes(gadget)
+                if frame_size > 0:
+                    for offset in range(0, len(audio_bytes), frame_size):
+                        chunk = audio_bytes[offset : offset + frame_size]
+                        if len(chunk) < frame_size:
+                            chunk = chunk + b"\x00" * (frame_size - len(chunk))
+                        gadget.send_audio(chunk)
+                else:
+                    gadget.send_audio(audio_bytes)
         except OSError:
             return {"ok": False, "status": 503, "error": "send_failed"}
 
@@ -681,7 +690,7 @@ class GadgetHub:
         if msg_type == "device_telemetry":
             telemetry: dict[str, Any] = {"updated_at": time.time()}
             for key in ("battery_present", "battery_pct", "temp_c", "charging", "uptime_s"):
-                if key in msg:
+                if key in msg and type(msg[key]) in (bool, int, float):
                     telemetry[key] = msg[key]
             gadget.last_telemetry = telemetry
             return

@@ -13,7 +13,7 @@
 - **全仓验证全部通过（零警告、零隐私命中）**：
   - `python3 -X utf8 tools/check_privacy.py` → **`PASSED: 0 findings.`**
   - `python3 -X utf8 tools/doctor.py` → **`READY`（退出码 `0`，零密钥输出）**
-  - `python3 -W error::ResourceWarning -X utf8 -m unittest discover -s tests -v` → **`87/87 OK`**
+  - `python3 -W error::ResourceWarning -X utf8 -m unittest discover -s tests -v` → **`92/92 OK`**
   - `python3 -X utf8 -m unittest discover -s clients/linux-gadget -v` → **`6 passed, 1 skipped`（可选 `websockets`）**
   - `python3 -X utf8 -m unittest discover -s bridges/xiaoai -v` → **`8/8 OK`**
   - `python3 -X utf8 tools/eval_benchmark.py` → **`132/134` 通过**（`power=28/28`、`temperature=12/12`、`brightness=10/10`、`kelvin=8/8`、`ir=8/8`、`correction=8/8`、`negative=24/24`、`repeat=8/8`；高频中文口令 **`66/66 = 100.00%`**；否定句误执行 / 疑问句写入 / 未配置房间写入 / 重复执行均为 **`0`**；仅 `question-110` 只读查询与 `unknown-122` 示例已有 `书房` 两项约定差异，均 `0` 写入）。

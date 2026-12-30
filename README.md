@@ -11,9 +11,9 @@
 ## English Summary
 
 **HomeVoice** is an open-source **Muse Gadget-inspired hardware runtime and thin gateway** — no new hardware required. It turns spare Android phones and legacy smart speakers (such as XiaoAI) into always-on, hands-free physical bodies for **Bring Your Own Agent (BYOA)** workflows.
-- **Hands-Free Old Android Kiosk (Planned, M2)**: Native Kotlin runtime targeting Android 8.0+ / API 26+ spare phones (as well as modern phones) with foreground kiosk keep-alive, hardware AEC, offline wake word, expressive idle screen/cards, optional on-demand vision frames, resource budgets, and battery/thermal protection. Supports both **zero-server direct API mode** (no Git/Docker/Python required) and **Hub gateway mode**.
-- **Legacy XiaoAI & `xiaozhi` Compatibility (Planned, M3)**: Prioritizes `open-xiaoai` low-latency streaming for supported Linux-based XiaoAI speakers (plus an optional cloud-polling bridge fallback) and adapts the `xiaozhi` WebSocket/Opus/Device-MCP protocol so existing ESP32 hardware works out of the box.
-- **Thin Gateway + External Agents + Proactive Push (Planned, M1/M3)**: Fast path connects directly to native full-duplex voice APIs (Volcengine Doubao Realtime / OpenAI Realtime / Gemini Live); slow path delegates memory, workflows, and async tasks to external agents (Coze / Dify / MCP / custom webhooks) with proactive speech & card push back to devices.
+- **Hands-Free Old Android Kiosk (M2 — source & CI ready, hardware soak pending)**: Native Kotlin runtime targeting Android 8.0+ / API 26+ spare phones (as well as modern phones) with foreground kiosk keep-alive, hardware AEC, offline wake-word plugin hook, expressive idle screen/cards, optional on-demand vision frames, resource budgets, battery/thermal protection, and optional LAN self-signed TLS SHA-256 fingerprint pinning. Supports both **zero-server direct API mode** (no Git/Docker/Python required) and **Hub gateway mode**.
+- **Legacy XiaoAI & `xiaozhi` Compatibility (M3 — adapters & cloud bridge ready, hardware pending)**: Includes `/v1/xiaozhi/ws` (MCP zero-trust bridge), `/v1/open-xiaoai/ws` streaming adapter, and an optional opt-in cloud-polling bridge (`bridges/xiaoai/`).
+- **Thin Gateway + External Agents + Proactive Push (M1/M3/M4 — offline verified, live APIs pending)**: Fast path connects directly to native full-duplex voice APIs via `GadgetRealtimeBridge` (Volcengine Doubao Realtime / Gemini Live); slow path exposes OpenAI-compatible HTTP/SSE endpoints, multi-room `POST /v1/push` (chunked PCM downlink + DND), `POST /v1/devices/<id>/tool`, native TLS 1.2+ HTTPS/WSS, and `tools/doctor.py`.
 - **Optional Zero-Trust Home Assistant Plugin**: Tier 0/1/2/X allowlists, strict confirmation, hard blocks on locks & critical plugs, readback verification, and a SHA-256 audit chain — no LLM or gadget ever receives your `HA_TOKEN`.
 - Licensed under the [MIT License](LICENSE). See [`docs/PRODUCT_SPEC.md`](docs/PRODUCT_SPEC.md), [`docs/GADGET_PROTOCOL.md`](docs/GADGET_PROTOCOL.md), and [`docs/BACKLOG_AND_ROADMAP.md`](docs/BACKLOG_AND_ROADMAP.md).
 
@@ -93,15 +93,15 @@ python -X utf8 -m homevoice
 |---|---|---|
 | 定位规格书、RFC 协议草案、设备矩阵、双轨与 GPT 路线图 | ✅ 已定稿 | 见下方文档导航 |
 | 轨道 S：`P0-1` ~ `P0-5`（守卫、统一鉴权、严格回读、幂等、CI/隐私扫描） | ✅ 代码已闭环 | 离线单测与盲审均 `PASS`；**待真实 HA 实例联调** |
-| `homevoice/gadget_hub/`（RFC 6455 WS 双通道 + Proactive Push + DND） | ✅ 已实现 | 含 `urgent_sources`、顶层 `confirm_id`、有界 LRU 与预 `hello` 超时关连 |
-| `DoubaoRealtimeBrain` / `GeminiLiveBrain` 真并发全双工适配 | ✅ 已实现 | 并发收发、`barge_in` 与工具隔离已单测；**待真实凭证实网验证** |
+| `homevoice/gadget_hub/`（RFC 6455 WS 双通道 + Proactive Push + `GadgetRealtimeBridge`） | ✅ 已实现 | 含原生 TLS 1.2+ HTTPS/WSS、24kHz→16kHz 重采样、641B 分帧、防重连风暴、`barge_in` 代际守卫、DND 与 `AuxiliaryAlertSender` |
+| `DoubaoRealtimeBrain` / `GeminiLiveBrain` 真并发全双工适配 | ✅ 已实现 | 并发收发、`barge_in`、有限 gzip 解压与工具隔离已单测；**待真实凭证实网验证** |
 | `clients/linux-gadget/` 参考守护进程 | ✅ 已实现 | 离线测试通过，已与 `/v1/gadget/ws` 完成真 TCP WS 端到端互通 |
-| `clients/android-gadget/` 原生旧安卓 Kiosk 端（Kotlin, API 26+） | 🟡 源码已合入 | 双模式、AEC、防鼓包与脱敏诊断已写就；**待 APK 编译与真机长测** |
-| `POST /v1/chat/completions`、`GET /v1/models`（OpenAI 兼容） | ✅ 已实现 | JSON + SSE 流式、Bearer 鉴权、幂等 `409` |
-| `GET /v1/xiaozhi/ws`（`xiaozhi` WebSocket MCP 桥接） | ✅ 已实现 | 共享零信任策略与硬禁规则；**待真实 ESP32 硬件验证** |
-| `bridges/xiaoai/`（可选免刷机小爱云端轮询桥接） | 🟡 代码已合入 | 默认关闭、独立 Compose profile（~2–3s 延迟）；**待真实音箱验证** |
-| `tools/ha_discover.py` & 134 条中文文本路由基准 | ✅ 已实现 | 基准 **`132/134` 通过**（高频口令 `66/66`，否定/疑问/重复写入均为 `0`） |
-| `open-xiaoai` 刷机流式适配 & M4 视觉/多房间协同 | ⏳ 待推进 | 后续里程碑 |
+| `clients/android-gadget/` 原生旧安卓 Kiosk 端（Kotlin, API 26+） | 🟡 源码与 CI 已合入 | 双模式、AEC、防鼓包、无电池传感器区分、防断流播放缓冲与内网自签 TLS SHA-256 固定已写就；**待 CI `android-build` 与真机长测** |
+| `POST /v1/chat/completions`、`GET /v1/models`、`POST /v1/push`、`POST /v1/devices/<id>/tool` | ✅ 已实现 | JSON + SSE 流式、多房间推送路由、受控设备工具调用、Bearer 鉴权、防爆破锁定与幂等 `409` |
+| `GET /v1/xiaozhi/ws` & `GET /v1/open-xiaoai/ws` 生态适配 | ✅ 已实现 | 共享零信任策略与硬禁规则；**待真实 ESP32 / 小爱流式硬件验证** |
+| `bridges/xiaoai/`（可选免刷机小爱云端轮询桥接） | 🟡 代码已合入 | 默认关闭、独立 Compose profile（~2–3s 延迟，含慢脑验证码拦截）；**待真实音箱验证** |
+| `tools/doctor.py`、`tools/ha_discover.py` & 134 条中文文本路由基准 | ✅ 已实现 | 零密钥部署自检；基准 **`132/134` 通过**（高频口令 `66/66`，否定/疑问/重复写入均为 `0`） |
+| 真实云端 API / 真实 HA / 硬件唤醒词插件 / 多模态 `vision_frame` 消费 | ⏳ 待推进 | 后续里程碑与实机联调 |
 
 ---
 

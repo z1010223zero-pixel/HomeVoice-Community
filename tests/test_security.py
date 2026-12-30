@@ -64,10 +64,34 @@ class SecurityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.consume(item.confirm_id, approve=non_bool, code=item.code)
 
-        # Wrong code does not approve.
+        # Wrong code does not approve, and locks out after 5 failed attempts.
         ok, _, reason = store.consume(item.confirm_id, approve=True, code="000000")
         self.assertFalse(ok)
         self.assertEqual(reason, "code_mismatch")
+
+        # Domain/capability enforcement on control params.
+        for bad_params in (
+            {"entity_id": "light.living_room_main", "service": "send_command", "command": "power"},
+            {"entity_id": "climate.living_ac", "service": "turn_on", "brightness_pct": 50},
+            {"entity_id": "climate.living_ac", "service": "turn_on", "kelvin": 4000},
+        ):
+            d_bad = self.policy.evaluate("ha.control", bad_params)
+            self.assertFalse(d_bad.allowed)
+            self.assertEqual(d_bad.tier, Tier.TIER_X_FORBIDDEN)
+
+        # Brute-force lockout destroys item on 5th mismatch.
+        lock_item = store.create("owner", "ha.control", {"entity_id": "switch.aquarium_heater", "service": "turn_on"}, ttl_sec=60.0)
+        wrong = "999999" if lock_item.code != "999999" else "888888"
+        for _ in range(4):
+            ok_w, _, r_w = store.consume(lock_item.confirm_id, approve=True, code=wrong)
+            self.assertFalse(ok_w)
+            self.assertEqual(r_w, "code_mismatch")
+        ok_lock, _, r_lock = store.consume(lock_item.confirm_id, approve=True, code=wrong)
+        self.assertFalse(ok_lock)
+        self.assertEqual(r_lock, "max_attempts_exceeded")
+        ok_after, _, r_after = store.consume(lock_item.confirm_id, approve=True, code=lock_item.code)
+        self.assertFalse(ok_after)
+        self.assertEqual(r_after, "not_found_or_expired")
 
         # Correct approval succeeds once and is then consumed.
         ok, resolved, reason = store.consume(item.confirm_id, approve=True, code=item.code)
