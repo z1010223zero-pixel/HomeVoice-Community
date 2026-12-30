@@ -175,7 +175,7 @@ def parse_push_request(body: dict[str, Any], *, default_push_id: str) -> Proacti
     if card is not None:
         if not isinstance(card, dict):
             raise ValueError("card must be a JSON object")
-        if str(card.get("kind", "")).strip() == "confirm_tier2":
+        if str(card.get("kind", "")).strip().lower() == "confirm_tier2":
             raise ValueError("proactive push cannot use confirm_tier2 card")
         if "ttl_s" in card and (type(card["ttl_s"]) is not int or not (1 <= card["ttl_s"] <= 86400)):
             raise ValueError("card.ttl_s must be an integer in [1, 86400]")
@@ -273,7 +273,7 @@ def build_proactive_push(req: ProactivePushRequest) -> dict[str, Any]:
     }
     if req.card is not None:
         kind = str(req.card.get("kind", "info")).strip()
-        if kind == "confirm_tier2":
+        if kind.lower() == "confirm_tier2":
             raise ValueError("proactive push cannot use confirm_tier2 card")
         safe_card: dict[str, Any] = {
             "card_id": str(req.card.get("card_id", req.push_id)),

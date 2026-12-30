@@ -238,7 +238,9 @@ class HomeAssistantExecutor:
                 raw = raw_bytes.decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Home Assistant HTTP {exc.code} on {path}") from None
+            with exc:
+                code = exc.code
+            raise RuntimeError(f"Home Assistant HTTP {code} on {path}") from None
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Home Assistant unreachable: {exc.reason}") from None
 

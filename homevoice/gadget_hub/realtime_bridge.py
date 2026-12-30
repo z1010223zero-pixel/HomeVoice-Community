@@ -682,12 +682,14 @@ class GadgetRealtimeBridge:
                     session.suppressed_after_barge_in = False
                     continue
                 norm = extract_realtime_event(event)
-                self._handle_normalized_event(session, norm, frame_size)
                 if norm["error"] is not None:
+                    session.closed = True
                     with self._lock:
                         if not gadget.conn.closed:
                             self._halted_gadgets[device_id] = gadget
+                    self._handle_normalized_event(session, norm, frame_size)
                     break
+                self._handle_normalized_event(session, norm, frame_size)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

@@ -134,6 +134,8 @@ def _decompress_gzip_limited(raw_body: bytes, *, max_bytes: int = MAX_DECOMPRESS
     tail = decomp.flush()
     if len(out) + len(tail) > max_bytes:
         raise ValueError("compressed payload too large")
+    if not decomp.eof or decomp.unused_data:
+        raise ValueError("invalid or truncated compressed payload")
     return out + tail
 
 

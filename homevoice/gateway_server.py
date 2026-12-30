@@ -551,6 +551,9 @@ def create_server(
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                     return
+                if not self._origin_allowed():
+                    _send_json(self, 403, {"ok": False, "error": "cross_origin_forbidden"})
+                    return
                 try:
                     sec_key = parse_upgrade_headers(self.headers)
                 except WebSocketProtocolError as exc:
@@ -578,6 +581,9 @@ def create_server(
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                     return
+                if not self._origin_allowed():
+                    _send_json(self, 403, {"ok": False, "error": "cross_origin_forbidden"})
+                    return
                 try:
                     sec_key = parse_upgrade_headers(self.headers)
                 except WebSocketProtocolError as exc:
@@ -604,6 +610,9 @@ def create_server(
             if parsed.path == "/v1/xiaozhi/ws":
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                    return
+                if not self._origin_allowed():
+                    _send_json(self, 403, {"ok": False, "error": "cross_origin_forbidden"})
                     return
                 try:
                     sec_key = parse_upgrade_headers(self.headers)
