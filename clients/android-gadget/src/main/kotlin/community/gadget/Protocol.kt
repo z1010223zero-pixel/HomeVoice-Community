@@ -12,8 +12,8 @@ data class Budget(val animation: Boolean, val vision: Boolean, val heavyWake: Bo
 }
 
 fun normalizeCertPin(raw: String): String {
-    val clean = raw.replace(":", "").replace(" ", "").trim().uppercase()
-    if (clean.isEmpty()) return ""
+    if (raw.trim().isEmpty()) return ""
+    val clean = raw.replace(":", "").replace(" ", "").trim().uppercase(java.util.Locale.ROOT)
     require(clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) {
         "invalid SHA-256 fingerprint"
     }

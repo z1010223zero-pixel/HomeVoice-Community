@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import secrets
 import threading
@@ -489,7 +490,7 @@ class GadgetHub:
                         "v": PROTOCOL_VERSION,
                         "type": "ui_card",
                         "card_id": str(req.card.get("card_id", req.push_id)),
-                        "kind": str(req.card.get("kind", "info")),
+                        "kind": str(req.card.get("kind", "info")).strip() or "info",
                         "title": str(req.card.get("title", "")),
                         "body": str(req.card.get("body", "")),
                         "ttl_s": int(req.card.get("ttl_s", 300)),
@@ -690,8 +691,10 @@ class GadgetHub:
         if msg_type == "device_telemetry":
             telemetry: dict[str, Any] = {"updated_at": time.time()}
             for key in ("battery_present", "battery_pct", "temp_c", "charging", "uptime_s"):
-                if key in msg and type(msg[key]) in (bool, int, float):
-                    telemetry[key] = msg[key]
+                if key in msg:
+                    val = msg[key]
+                    if type(val) in (bool, int) or (type(val) is float and math.isfinite(val)):
+                        telemetry[key] = val
             gadget.last_telemetry = telemetry
             return
 

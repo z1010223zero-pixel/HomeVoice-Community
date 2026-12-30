@@ -334,6 +334,10 @@ class AuditLog:
                 line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
                 if os.name == "posix":
                     fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError:
+                        pass
                     with os.fdopen(fd, "a", encoding="utf-8") as handle:
                         handle.write(line)
                 else:

@@ -33,11 +33,12 @@ def _default_transport(
         with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
             return int(resp.status), resp.read(MAX_ALERT_RESPONSE_BYTES).decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as exc:
-        try:
-            text = exc.read(MAX_ALERT_RESPONSE_BYTES).decode("utf-8", errors="ignore")
-        except Exception:
-            text = ""
-        return int(exc.code), text
+        with exc:
+            try:
+                text = exc.read(MAX_ALERT_RESPONSE_BYTES).decode("utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            return int(exc.code), text
 
 
 def _format_confirm_text(alert_payload: dict[str, Any]) -> str:

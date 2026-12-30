@@ -85,7 +85,9 @@ def _default_http_post(url: str, payload: dict[str, Any], headers: dict[str, str
                 raise RuntimeError("LLM response too large")
             return json.loads(raw_bytes.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"LLM HTTP {exc.code}") from None
+        with exc:
+            code = exc.code
+        raise RuntimeError(f"LLM HTTP {code}") from None
     except urllib.error.URLError as exc:
         raise RuntimeError(f"LLM request failed: {exc.reason}") from None
 

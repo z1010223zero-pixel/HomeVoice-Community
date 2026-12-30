@@ -79,7 +79,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
             }
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
-        val sslContext = SSLContext.getInstance("TLSv1.2").apply {
+        val sslContext = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf<TrustManager>(trustManager), null)
         }
         return builder
@@ -240,9 +240,15 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
                 face(Face.LISTENING)
             }
             "ui_card" -> {
-                val card = Card(m, elapsedRealtime())
-                if (m.optString("kind") == "confirm_tier2") activeConfirmUntil = card.expires
-                display(card)
+                val now = elapsedRealtime()
+                val kind = m.optString("kind").lowercase(java.util.Locale.ROOT)
+                if (kind == "confirm_tier2") {
+                    val card = Card(m, now)
+                    activeConfirmUntil = card.expires
+                    display(card)
+                } else if (now >= activeConfirmUntil) {
+                    display(Card(m, now))
+                }
             }
             "proactive_push" -> {
                 val speak = wire.push(m) ?: return

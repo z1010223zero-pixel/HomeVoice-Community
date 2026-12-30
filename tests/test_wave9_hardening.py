@@ -3,17 +3,20 @@ import base64
 import gzip
 import importlib.util
 import json
+import os
 import struct
+import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from collections import deque
 from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from unittest.mock import patch
 
-from homevoice.alerts import WebhookAlertSender
+from homevoice.alerts import WebhookAlertSender, _default_transport
 from homevoice.brains.doubao_realtime import (
     COMPRESS_GZIP,
     FLAG_WITH_EVENT,
@@ -25,22 +28,24 @@ from homevoice.brains.doubao_realtime import (
     DoubaoRealtimeConfig,
     decode_realtime_frame,
 )
-from homevoice.brains.openai_compat import OpenAICompatibleBrain
+from homevoice.brains.openai_compat import OpenAICompatibleBrain, _default_http_post
 from homevoice.executors import HomeAssistantExecutor, MockHomeExecutor
 from homevoice.gadget_hub import (
     AUDIO_PREFIX_UPLINK,
-    ConnectedGadget,
     GadgetHub,
     GadgetRealtimeBridge,
+    WebSocketError,
     WebSocketProtocolError,
     connect_websocket,
     encode_audio_frame,
 )
+from homevoice.gadget_hub.hub import ConnectedGadget
 from homevoice.gadget_hub.protocol import AudioSpec, GadgetCapabilities, GadgetHello
-from homevoice.gadget_hub.ws_transport import OPCODE_BINARY, OPCODE_TEXT
+from homevoice.gadget_hub.realtime_bridge import _BridgeSession
+from homevoice.gadget_hub.ws_transport import OPCODE_BINARY
 from homevoice.gateway_server import create_server
 from homevoice.jarvis import JarvisOrchestrator
-from homevoice.security import JarvisConfig, PolicyConfig, load_jarvis_config
+from homevoice.security import AuditLog, JarvisConfig, PolicyConfig, Tier, load_jarvis_config
 from tools.doctor import run_doctor
 
 
@@ -214,18 +219,30 @@ class Wave9HardeningTests(unittest.TestCase):
                 _, raw_w = ws.recv_frame()
                 client.receive(raw_w.decode("utf-8"))
 
-                # confirm_tier2 card spoofing rejected 400.
+                # confirm_tier2 card spoofing rejected 400 (case-insensitive).
                 st_spoof, _, _ = _http_raw(
                     "POST", f"{base}/v1/devices/w9-dev/push",
                     payload={
                         "source_agent": "evil",
-                        "card": {"card_id": "c1", "kind": "confirm_tier2", "title": "fake", "actions": [{"id": "approve"}]},
+                        "card": {"card_id": "c1", "kind": "Confirm_Tier2", "title": "fake", "actions": [{"id": "approve"}]},
                     },
                 )
                 self.assertEqual(st_spoof, 400)
 
-                # Non-scalar telemetry rejected cleanly.
-                ws.send_text(json.dumps({"v": 1, "type": "device_telemetry", "battery_pct": {"nested": "bad"}, "temp_c": 25.5}))
+                # Unauthenticated WS upgrade rejects cross-origin CSWSH.
+                for ws_path in ("/v1/gadget/ws", "/v1/open-xiaoai/ws", "/v1/xiaozhi/ws"):
+                    with self.assertRaises(WebSocketError) as ws_ctx:
+                        connect_websocket("127.0.0.1", port, ws_path, headers={"Origin": "https://evil.example"})
+                    self.assertIn("403", str(ws_ctx.exception))
+
+                # Non-scalar and non-finite telemetry rejected cleanly.
+                ws.send_text(json.dumps({
+                    "v": 1,
+                    "type": "device_telemetry",
+                    "battery_pct": {"nested": "bad"},
+                    "uptime_s": float("nan"),
+                    "temp_c": 25.5,
+                }))
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline:
                     devs = [d for d in server.gadget_hub.list_devices() if d["device_id"] == "w9-dev"]
@@ -234,6 +251,7 @@ class Wave9HardeningTests(unittest.TestCase):
                     time.sleep(0.02)
                 dev = next(d for d in server.gadget_hub.list_devices() if d["device_id"] == "w9-dev")
                 self.assertNotIn("battery_pct", dev["telemetry"])
+                self.assertNotIn("uptime_s", dev["telemetry"])
 
                 # 1400B audio_b64 => 3 exact 641B frames (last zero-padded).
                 pcm_1400 = b"\x01\x02" * 700
@@ -323,6 +341,128 @@ class Wave9HardeningTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+    def test_wave10_redirect_audit_chmod_gzip_strict_and_barge_in_suppression(self):
+        # 1. Real loopback HTTP 302 redirect is blocked without forwarding Authorization.
+        seen_paths: list[str] = []
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):  # noqa: N802
+                seen_paths.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+
+            def do_POST(self):  # noqa: N802
+                seen_paths.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+
+        r_srv = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        r_port = r_srv.server_address[1]
+        r_thread = threading.Thread(target=r_srv.serve_forever, daemon=True)
+        r_thread.start()
+        try:
+            r_base = f"http://127.0.0.1:{r_port}"
+            status, _ = _default_transport(f"{r_base}/hook", {"ok": True}, {"Authorization": "Bearer secret"}, 2.0)
+            self.assertEqual(status, 302)
+            with self.assertRaises(RuntimeError):
+                _default_http_post(f"{r_base}/chat", {"a": 1}, {"Authorization": "Bearer secret"}, 2.0)
+            cfg = load_jarvis_config(Path("examples/jarvis.example.json"))
+            ha_exec = HomeAssistantExecutor(r_base, "ha-secret", cfg.devices, timeout_sec=2.0)
+            self.assertIsNone(ha_exec.get_state("light.living_room_main"))
+            self.assertNotIn("/target", seen_paths)
+        finally:
+            r_srv.shutdown()
+            r_srv.server_close()
+            r_thread.join(timeout=3)
+
+        # 2. Pre-existing 0o644 audit file is tightened to 0o600 atomically on POSIX.
+        if os.name == "posix":
+            with tempfile.TemporaryDirectory() as tmp:
+                audit_path = Path(tmp) / "audit.jsonl"
+                audit_path.write_text("", encoding="utf-8")
+                os.chmod(audit_path, 0o644)
+                log = AuditLog(audit_path)
+                log.append(actor="t", action="a", tier=Tier.TIER_0_READ, outcome="ok", reason="r")
+                self.assertEqual(os.stat(audit_path).st_mode & 0o777, 0o600)
+
+        # 3. Truncated and multi-member gzip payloads are rejected.
+        def _wrap_gz(gz_bytes: bytes) -> bytes:
+            header = bytes([
+                (PROTOCOL_VERSION << 4) | HEADER_SIZE_WORDS,
+                (MSG_FULL_SERVER_RESPONSE << 4) | FLAG_WITH_EVENT,
+                (SERIAL_JSON << 4) | COMPRESS_GZIP,
+                0x00,
+            ])
+            return b"".join([header, struct.pack(">I", 100), struct.pack(">I", len(gz_bytes)), gz_bytes])
+
+        full_gz = gzip.compress(b'{"ok":true}')
+        with self.assertRaises(ValueError):
+            decode_realtime_frame(_wrap_gz(full_gz[:-4]))
+        with self.assertRaises(ValueError):
+            decode_realtime_frame(_wrap_gz(full_gz + full_gz))
+
+        # 4. suppressed_after_barge_in drops stale audio and speaking state until flush_tail.
+        class _FakeConn:
+            closed = False
+
+            def __init__(self):
+                self.json_msgs: list[dict] = []
+                self.audio_msgs: list[bytes] = []
+
+            def send_text(self, text: str) -> None:
+                self.json_msgs.append(json.loads(text))
+
+            def send_binary(self, data: bytes) -> None:
+                self.audio_msgs.append(data)
+
+        cfg = load_jarvis_config(Path("examples/jarvis.example.json"))
+        orch = JarvisOrchestrator(cfg, MockHomeExecutor(cfg.devices), DoubaoRealtimeBrain())
+        bridge = GadgetRealtimeBridge(orch)
+        conn = _FakeConn()
+        gadget = ConnectedGadget(
+            hello=GadgetHello(
+                device_id="b-1",
+                device_type="linux_daemon",
+                room="desk",
+                audio=AudioSpec(codec="pcm_s16le", sample_rate=16000, channels=1, frame_ms=20),
+                capabilities=GadgetCapabilities(),
+                fw_version="0.1",
+            ),
+            conn=conn,  # type: ignore[arg-type]
+        )
+        loop = asyncio.new_event_loop()
+        try:
+            sess = _BridgeSession(
+                gadget=gadget,
+                queue=asyncio.Queue(),
+                barge_in_event=asyncio.Event(),
+                pending_uplink=deque(),
+                suppressed_after_barge_in=True,
+            )
+            bridge._handle_normalized_event(
+                sess,
+                {"audio": b"\x01\x02" * 320, "audio_rate": 16000, "next_state": "speaking",
+                 "flush_tail": False, "interrupted": False, "error": None, "tool_blocked": None},
+                640,
+            )
+            self.assertEqual(conn.audio_msgs, [])
+            self.assertEqual(conn.json_msgs, [])
+            bridge._handle_normalized_event(
+                sess,
+                {"audio": None, "audio_rate": None, "next_state": "listening",
+                 "flush_tail": True, "interrupted": False, "error": None, "tool_blocked": None},
+                640,
+            )
+            self.assertFalse(sess.suppressed_after_barge_in)
+            self.assertEqual(conn.json_msgs[-1]["state"], "listening")
+        finally:
+            loop.close()
 
 
 if __name__ == "__main__":

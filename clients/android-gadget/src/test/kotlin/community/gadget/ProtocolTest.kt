@@ -81,5 +81,7 @@ class ProtocolTest {
         assertEquals(hex.uppercase(), normalizeCertPin(hex.chunked(4).joinToString(" ")))
         assertTrue(runCatching { normalizeCertPin("abcd") }.isFailure)
         assertTrue(runCatching { normalizeCertPin("z".repeat(64)) }.isFailure)
+        assertTrue(runCatching { normalizeCertPin(":::") }.isFailure)
+        assertTrue(runCatching { normalizeCertPin(" : ") }.isFailure)
     }
 }
