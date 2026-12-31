@@ -15,6 +15,8 @@ from .parser import RoomTargets, guard_control_intent, is_fault_symptom_only, pa
 from .security import AuditLog, ConfirmationStore, JarvisConfig, SecurityPolicy, Tier
 
 AlertSender = Callable[[dict[str, Any]], bool]
+TurnStamp = tuple[bytes, bool, str]
+TurnEntry = tuple[TurnStamp, dict[str, Any]]
 
 
 class TurnConflictError(ValueError):
@@ -32,12 +34,22 @@ class JarvisOrchestrator:
         *,
         audit_path: Path | None = None,
         alert_sender: AlertSender | None = None,
+        max_turn_cache_entries: int = 4096,
+        turn_cache_ttl_seconds: float = 3600,
+        max_sessions: int = 1024,
+        session_ttl_seconds: float = 86400,
+        time_fn: Callable[[], float] = time.monotonic,
+        max_confirm_attempts: int = 5,
     ) -> None:
+        if max_turn_cache_entries < 1 or max_sessions < 1:
+            raise ValueError("cache capacities must be positive")
+        if turn_cache_ttl_seconds <= 0 or session_ttl_seconds <= 0:
+            raise ValueError("cache TTLs must be positive")
         self.config = config
         self.executor = executor
         self.brain = brain
         self.policy = SecurityPolicy(config.policy)
-        self.confirms = ConfirmationStore()
+        self.confirms = ConfirmationStore(max_attempts=max_confirm_attempts)
         self.audit = AuditLog(audit_path)
         self.alert_sender = alert_sender
         self.alias_map = config.alias_map()
@@ -45,24 +57,45 @@ class JarvisOrchestrator:
         self._configured_rooms = frozenset(spec.room for spec in config.devices.values() if spec.room)
         self.brain_calls = 0
         self._lock = threading.Lock()
-        self._max_turn_cache = 2048
-        self._max_handed_off_sessions = 1024
-        self._turn_cache: OrderedDict[tuple[str, str], tuple[tuple[bytes, bool], dict[str, Any]]] = OrderedDict()
-        self._session_handed_off: OrderedDict[str, None] = OrderedDict()
+        self._time_fn = time_fn
+        self._max_turn_cache = max_turn_cache_entries
+        self._turn_ttl = turn_cache_ttl_seconds
+        self._max_handed_off_sessions = max_sessions
+        self._session_ttl = session_ttl_seconds
+        self._turn_cache: OrderedDict[tuple[str, str], TurnEntry] = OrderedDict()
+        # Completion order stays independent of LRU promotions on replay.
+        self._turn_expiry: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._session_handed_off: OrderedDict[str, float] = OrderedDict()
+
+    def _get_turn(self, key: tuple[str, str]) -> TurnEntry | None:
+        now = self._time_fn()
+        while self._turn_expiry and next(iter(self._turn_expiry.values())) <= now:
+            expired, _ = self._turn_expiry.popitem(last=False)
+            del self._turn_cache[expired]
+        return self._turn_cache.get(key)
 
     def _set_turn_cache(
         self,
         key: tuple[str, str],
-        stamp: tuple[bytes, bool],
+        stamp: TurnStamp,
         value: dict[str, Any],
+        *,
+        pending: bool = False,
     ) -> None:
+        # Pin in-flight reservations so slow calls cannot be executed twice.
+        if pending and len(self._turn_cache) >= self._max_turn_cache:
+            victim = next((k for k in self._turn_cache if k in self._turn_expiry), None)
+            if victim is None:
+                raise ValueError("too many turns in progress")
+            del self._turn_cache[victim]
+            del self._turn_expiry[victim]
+        if not pending:
+            self._turn_expiry[key] = self._time_fn() + self._turn_ttl
         self._turn_cache[key] = (stamp, value)
         self._turn_cache.move_to_end(key)
-        while len(self._turn_cache) > self._max_turn_cache:
-            self._turn_cache.popitem(last=False)
 
     def _mark_session_handed_off(self, session_id: str) -> None:
-        self._session_handed_off[session_id] = None
+        self._session_handed_off[session_id] = self._time_fn() + self._session_ttl
         self._session_handed_off.move_to_end(session_id)
         while len(self._session_handed_off) > self._max_handed_off_sessions:
             self._session_handed_off.popitem(last=False)
@@ -276,18 +309,19 @@ class JarvisOrchestrator:
         turn_id: str | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
+        actor = actor.strip() or "user"
         cleaned = text.strip() if isinstance(text, str) else ""
         if not cleaned:
             if turn_id is not None and isinstance(turn_id, str) and turn_id.strip():
                 sid = (session_id or "default").strip() or "default"
                 tid = turn_id.strip()
                 with self._lock:
-                    if (sid, tid) in self._turn_cache:
+                    if self._get_turn((sid, tid)) is not None:
                         raise TurnConflictError("turn_id already used with different request")
             return {"ok": False, "route": "invalid", "reply": "请输入有效的中文指令或问题。", "brain_calls": 0}
 
         cache_key: tuple[str, str] | None = None
-        stamp: tuple[bytes, bool] | None = None
+        stamp: TurnStamp | None = None
         if turn_id is not None:
             if not isinstance(turn_id, str) or not turn_id.strip():
                 raise ValueError("turn_id must be a non-empty string")
@@ -296,13 +330,14 @@ class JarvisOrchestrator:
             sid = (session_id or "default").strip() or "default"
             tid = turn_id.strip()
             cache_key = (sid, tid)
-            stamp = (sha256(cleaned.encode("utf-8")).digest(), bool(uncertain))
+            stamp = (sha256(cleaned.encode("utf-8")).digest(), bool(uncertain), actor)
             with self._lock:
-                existing = self._turn_cache.get(cache_key)
+                existing = self._get_turn(cache_key)
                 if existing is not None:
                     old_stamp, cached_result = existing
                     if old_stamp != stamp:
                         raise TurnConflictError("turn_id already used with different request")
+                    self._turn_cache.move_to_end(cache_key)
                     replayed = dict(cached_result)
                     replayed["replayed"] = True
                     return replayed
@@ -317,6 +352,7 @@ class JarvisOrchestrator:
                         "reply": "该请求正在处理中，请稍后。",
                         "brain_calls": 0,
                     },
+                    pending=True,
                 )
 
         try:
@@ -424,6 +460,9 @@ class JarvisOrchestrator:
 
         # Step 1: Fast local exact-match parser (skipped once an explicit session hands off to brain).
         with self._lock:
+            now = self._time_fn()
+            while self._session_handed_off and next(iter(self._session_handed_off.values())) <= now:
+                self._session_handed_off.popitem(last=False)
             handed_off = session_id is not None and session_id in self._session_handed_off
 
         if not handed_off:

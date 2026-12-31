@@ -806,7 +806,14 @@ def create_server(
                 return
 
             if parsed.path == "/v1/chat":
-                text = body.get("text", "")
+                text = body.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    _send_json(self, 400, {"ok": False, "error": "text must be a non-empty string"})
+                    return
+                actor = body.get("actor", "user")
+                if not isinstance(actor, str):
+                    _send_json(self, 400, {"ok": False, "error": "actor must be a string"})
+                    return
                 uncertain = body.get("uncertain", False)
                 session_id = body.get("session_id")
                 turn_id = body.get("turn_id")
@@ -821,7 +828,8 @@ def create_server(
                     return
                 try:
                     result = orchestrator.handle_text(
-                        str(text),
+                        text,
+                        actor=actor,
                         uncertain=uncertain,
                         session_id=session_id,
                         turn_id=turn_id,

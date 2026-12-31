@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOMEVOICE_PORT=18780 \
     HOMEVOICE_CONFIG=/app/examples/jarvis.example.json
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY homevoice ./homevoice
 COPY tools ./tools
 COPY examples/demo.json examples/alternate.json examples/jarvis.example.json ./examples/
