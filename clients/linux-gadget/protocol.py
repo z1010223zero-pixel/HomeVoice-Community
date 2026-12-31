@@ -95,6 +95,8 @@ class Gadget:
                 self.queue.append(frame[1:])
             return
         event = json.loads(frame)
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str) or not event["type"].strip():
+            raise ValueError("expected an event with a non-empty type")
         if event.get("v", 1) != 1:
             raise ValueError("incompatible protocol")
         kind = event["type"]
