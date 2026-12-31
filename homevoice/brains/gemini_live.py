@@ -16,7 +16,7 @@ from .base import BrainMode, BrainTurnResult, ToolCall
 @dataclass(frozen=True)
 class GeminiLiveConfig:
     api_key: str = ""
-    model: str = "gemini-2.0-flash-live-001"
+    model: str = "gemini-live-1"
     allow_home_tools: bool = False
 
     @classmethod
@@ -24,7 +24,7 @@ class GeminiLiveConfig:
         raw_allow = os.getenv("GEMINI_ALLOW_HOME_TOOLS", "false").strip().lower()
         return cls(
             api_key=os.getenv("GEMINI_API_KEY", ""),
-            model=os.getenv("GEMINI_LIVE_MODEL", "gemini-2.0-flash-live-001"),
+            model=os.getenv("GEMINI_LIVE_MODEL", "gemini-live-1"),
             allow_home_tools=raw_allow in {"1", "true", "yes"},
         )
 
