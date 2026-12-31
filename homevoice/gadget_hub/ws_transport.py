@@ -304,6 +304,8 @@ def connect_websocket(
             ctx = ssl_context or ssl.create_default_context()
             sock = ctx.wrap_socket(sock, server_hostname=server_hostname or host)
             sock.settimeout(timeout)
+        if "\r" in path or "\n" in path:
+            raise WebSocketProtocolError("CRLF not allowed in WebSocket handshake")
         sec_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
         req_headers: dict[str, str] = {
             "Host": f"{host}:{port}",
@@ -316,10 +318,13 @@ def connect_websocket(
             lower_map = {k.lower(): k for k in req_headers}
             for k, v in headers.items():
                 key_str = str(k)
+                val_str = str(v)
+                if "\r" in key_str or "\n" in key_str or "\r" in val_str or "\n" in val_str:
+                    raise WebSocketProtocolError("CRLF not allowed in WebSocket handshake")
                 existing_key = lower_map.get(key_str.lower())
                 if existing_key is not None and existing_key != key_str:
                     del req_headers[existing_key]
-                req_headers[key_str] = str(v)
+                req_headers[key_str] = val_str
                 lower_map[key_str.lower()] = key_str
 
         lines = [f"GET {path} HTTP/1.1"]

@@ -2,7 +2,11 @@
 !Dockerfile
 !pyproject.toml
 !README.md
+!tools/
+!tools/*.py
 !homevoice/
+!tools/
+!tools/*.py
 !homevoice/**/*.py
 !examples/
 !examples/demo.json

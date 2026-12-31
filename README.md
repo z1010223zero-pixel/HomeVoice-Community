@@ -48,6 +48,8 @@ docker compose down
 内置的 [MCP 入口](homevoice/mcp_bridge.py) 可用 `python -X utf8 -m homevoice.mcp_bridge` 启动。
 接入云模型前请核对 [模型配置](docs/BRAINS_DOUBAO.md) 和服务商的数据处理条款。
 
+网关支持 HTTPS/WSS、主动推送与实时语音桥接。音箱适配入口包括 `/v1/xiaozhi/ws` 和 `/v1/open-xiaoai/ws`。容器内可运行 `python tools/doctor.py` 检查配置。
+
 ## 验证范围
 
 - [Android 云端回归](clients/android-gadget/CLOUD_QA.md) 记录了 Gemini Live 的双轮中文对话和播放数据校验。采用合成输入及测试中继，未测远场拾音、实体扬声器、声学打断或全天候保活。

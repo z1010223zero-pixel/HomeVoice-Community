@@ -133,16 +133,19 @@ class Kiosk : Activity() {
         val address = field("网关 WSS 地址或 Gemini 模型名")
         val secret = field("个人 API 凭据或设备令牌", true)
         val room = field("房间标识（可选）")
+        val certPin = field("自签名证书 SHA-256 指纹（可选，仅内网自签）")
         choices.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(v: AdapterView<*>) {}
             override fun onItemSelected(v: AdapterView<*>, view: View?, position: Int, id: Long) {
                 secret.text.clear()
+                if (position != 2) certPin.text.clear()
                 address.visibility = if (position == 0) View.GONE else View.VISIBLE
                 room.visibility = if (position == 2) View.VISIBLE else View.GONE
-                address.setText(if (position == 1) "gemini-live-1" else "")
+                certPin.visibility = if (position == 2) View.VISIBLE else View.GONE
+                address.setText(if (position == 1) "gemini-2.0-flash-live-001" else "")
             }
         }
-        listOf(choices, address, room, secret, label("凭据仅在内存中。连接后立即采音并发送给所选服务。", 14))
+        listOf(choices, address, room, certPin, secret, label("凭据仅在内存中。连接后立即采音并发送给所选服务。", 14))
             .forEach { form.addView(it) }
         val dialog = AlertDialog.Builder(this).setTitle("连接方式").setView(form)
             .setNegativeButton("取消", null).setPositiveButton("连接", null).create()
@@ -152,8 +155,12 @@ class Kiosk : Activity() {
             val id = prefs.getString("id", null) ?: UUID.randomUUID().toString().also {
                 prefs.edit().putString("id", it).apply()
             }
+            val pin = runCatching { normalizeCertPin(certPin.text.toString()) }.getOrElse {
+                toast("证书 SHA-256 指纹须为 64 位十六进制")
+                return@setOnClickListener
+            }
             val cfg = Connection(Link.values()[choices.selectedItemPosition], secret.text.toString().trim(),
-                address.text.toString().trim(), id, room.text.toString().ifBlank { "desk" }, budget())
+                address.text.toString().trim(), id, room.text.toString().ifBlank { "desk" }, budget(), pin)
             if (runCatching { cfg.request() }.isFailure || (cfg.link == Link.GEMINI && cfg.address.isBlank())) {
                 toast("请检查凭据与地址，Hub 路径为 /v1/gadget/ws")
                 return@setOnClickListener

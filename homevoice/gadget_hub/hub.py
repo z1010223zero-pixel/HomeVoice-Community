@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import secrets
 import threading
@@ -31,6 +32,7 @@ from .protocol import (
     parse_hello,
     parse_push_request,
 )
+from .realtime_bridge import pcm_frame_bytes
 from .ws_transport import OPCODE_BINARY, OPCODE_TEXT, WebSocketConnection, WebSocketProtocolError
 
 AudioHandler = Callable[["ConnectedGadget", bytes], bytes | None]
@@ -488,7 +490,7 @@ class GadgetHub:
                         "v": PROTOCOL_VERSION,
                         "type": "ui_card",
                         "card_id": str(req.card.get("card_id", req.push_id)),
-                        "kind": str(req.card.get("kind", "info")),
+                        "kind": str(req.card.get("kind", "info")).strip() or "info",
                         "title": str(req.card.get("title", "")),
                         "body": str(req.card.get("body", "")),
                         "ttl_s": int(req.card.get("ttl_s", 300)),
@@ -517,7 +519,15 @@ class GadgetHub:
         try:
             gadget.send_json(build_proactive_push(req))
             if audio_bytes is not None:
-                gadget.send_audio(audio_bytes)
+                frame_size = pcm_frame_bytes(gadget)
+                if frame_size > 0:
+                    for offset in range(0, len(audio_bytes), frame_size):
+                        chunk = audio_bytes[offset : offset + frame_size]
+                        if len(chunk) < frame_size:
+                            chunk = chunk + b"\x00" * (frame_size - len(chunk))
+                        gadget.send_audio(chunk)
+                else:
+                    gadget.send_audio(audio_bytes)
         except OSError:
             return {"ok": False, "status": 503, "error": "send_failed"}
 
@@ -682,7 +692,9 @@ class GadgetHub:
             telemetry: dict[str, Any] = {"updated_at": time.time()}
             for key in ("battery_present", "battery_pct", "temp_c", "charging", "uptime_s"):
                 if key in msg:
-                    telemetry[key] = msg[key]
+                    val = msg[key]
+                    if type(val) in (bool, int) or (type(val) is float and math.isfinite(val)):
+                        telemetry[key] = val
             gadget.last_telemetry = telemetry
             return
 

@@ -195,6 +195,7 @@ class _BridgeSession:
     # The following fields are mutated strictly on the bridge asyncio event-loop thread.
     pcm_tail: bytearray = field(default_factory=bytearray)
     speaking: bool = False
+    suppressed_after_barge_in: bool = False
     closed: bool = False
 
 
@@ -217,6 +218,7 @@ class GadgetRealtimeBridge:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._sessions: dict[str, _BridgeSession] = {}
+        self._halted_gadgets: dict[str, ConnectedGadget] = {}
         self._closed = False
         self._accepts_session_ids = self._detect_session_id_support()
         self._default_output_rate = self._detect_default_output_rate()
@@ -321,12 +323,14 @@ class GadgetRealtimeBridge:
     def _reset_session_on_loop(self, session: _BridgeSession) -> None:
         session.pcm_tail.clear()
         session.speaking = False
+        session.suppressed_after_barge_in = False
 
     def _barge_in_on_loop(self, session: _BridgeSession) -> None:
         if session.closed:
             return
         session.pcm_tail.clear()
         session.speaking = False
+        session.suppressed_after_barge_in = True
         session.barge_in_event.set()
 
     def _get_or_create_session(self, gadget: ConnectedGadget) -> _BridgeSession | None:
@@ -339,6 +343,8 @@ class GadgetRealtimeBridge:
         stale: _BridgeSession | None = None
         with self._lock:
             if self._closed or gadget.conn.closed:
+                return None
+            if self._halted_gadgets.get(device_id) is gadget:
                 return None
             existing = self._sessions.get(device_id)
             if existing is not None and existing.gadget is gadget and not existing.closed:
@@ -388,6 +394,9 @@ class GadgetRealtimeBridge:
         new_sid = gadget.active_session_id.strip() if isinstance(gadget.active_session_id, str) else ""
         device_id = gadget.hello.device_id
         stale: _BridgeSession | None = None
+        with self._lock:
+            if self._halted_gadgets.get(device_id) is gadget:
+                del self._halted_gadgets[device_id]
         if self._accepts_session_ids and new_sid:
             with self._lock:
                 existing = self._sessions.get(device_id)
@@ -458,6 +467,8 @@ class GadgetRealtimeBridge:
     def on_disconnect(self, gadget: ConnectedGadget) -> None:
         device_id = gadget.hello.device_id
         with self._lock:
+            if self._halted_gadgets.get(device_id) is gadget:
+                del self._halted_gadgets[device_id]
             current = self._sessions.get(device_id)
             if current is None or current.gadget is not gadget:
                 return
@@ -475,6 +486,7 @@ class GadgetRealtimeBridge:
             self._closed = True
             sessions = list(self._sessions.values())
             self._sessions.clear()
+            self._halted_gadgets.clear()
             for session in sessions:
                 session.closed = True
                 session.pending_uplink.clear()
@@ -570,6 +582,7 @@ class GadgetRealtimeBridge:
         if norm["interrupted"]:
             session.pcm_tail.clear()
             session.speaking = False
+            session.suppressed_after_barge_in = False
             self._safe_send_json(
                 gadget,
                 build_tts_stop(
@@ -581,8 +594,17 @@ class GadgetRealtimeBridge:
             self._safe_send_json(gadget, build_avatar_state("listening"))
             return
 
+        if norm["flush_tail"] and session.suppressed_after_barge_in:
+            session.pcm_tail.clear()
+            session.speaking = False
+            session.suppressed_after_barge_in = False
+            next_state = norm["next_state"]
+            if isinstance(next_state, str) and next_state in _VALID_AVATAR_STATES:
+                self._safe_send_json(gadget, build_avatar_state(next_state))
+            return
+
         audio = norm["audio"]
-        if isinstance(audio, bytes) and audio:
+        if isinstance(audio, bytes) and audio and not session.suppressed_after_barge_in:
             src_rate = norm["audio_rate"] if isinstance(norm["audio_rate"], int) else self._default_output_rate
             dst_rate = gadget.hello.audio.sample_rate
             if (
@@ -612,6 +634,8 @@ class GadgetRealtimeBridge:
 
         next_state = norm["next_state"]
         if isinstance(next_state, str) and next_state in _VALID_AVATAR_STATES:
+            if session.suppressed_after_barge_in and next_state == "speaking":
+                return
             session.speaking = next_state == "speaking"
             self._safe_send_json(gadget, build_avatar_state(next_state))
 
@@ -652,15 +676,28 @@ class GadgetRealtimeBridge:
             async for event in self.orchestrator.brain.stream_session(_audio_iter(), **kwargs):
                 if session.closed or gadget.conn.closed:
                     break
+                if isinstance(event, dict) and event.get("type") == "barge_in_sent":
+                    session.pcm_tail.clear()
+                    session.speaking = False
+                    session.suppressed_after_barge_in = False
+                    continue
                 norm = extract_realtime_event(event)
-                self._handle_normalized_event(session, norm, frame_size)
                 if norm["error"] is not None:
+                    session.closed = True
+                    with self._lock:
+                        if not gadget.conn.closed:
+                            self._halted_gadgets[device_id] = gadget
+                    self._handle_normalized_event(session, norm, frame_size)
                     break
+                self._handle_normalized_event(session, norm, frame_size)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             # Never leak raw exception text (may contain ?key=... URLs or tokens).
             safe_reason = type(exc).__name__
+            with self._lock:
+                if not gadget.conn.closed:
+                    self._halted_gadgets[device_id] = gadget
             self.orchestrator.audit.append(
                 actor=f"gadget:{device_id}",
                 action="gadget.realtime_error",

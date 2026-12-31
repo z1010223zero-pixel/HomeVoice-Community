@@ -12,6 +12,14 @@ from urllib.parse import urlparse
 TransportFn = Callable[[str, dict[str, Any], dict[str, str], float], tuple[int, str]]
 
 
+MAX_ALERT_RESPONSE_BYTES = 65536
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _default_transport(
     url: str,
     payload: dict[str, Any],
@@ -22,14 +30,15 @@ def _default_transport(
     req_headers = {"Content-Type": "application/json; charset=utf-8", **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read().decode("utf-8", errors="ignore")
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+            return int(resp.status), resp.read(MAX_ALERT_RESPONSE_BYTES).decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as exc:
-        try:
-            text = exc.read().decode("utf-8", errors="ignore")
-        except Exception:
-            text = ""
-        return int(exc.code), text
+        with exc:
+            try:
+                text = exc.read(MAX_ALERT_RESPONSE_BYTES).decode("utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            return int(exc.code), text
 
 
 def _format_confirm_text(alert_payload: dict[str, Any]) -> str:
@@ -66,7 +75,8 @@ class WebhookAlertSender:
         self._transport = transport or _default_transport
 
     def __call__(self, alert_payload: dict[str, Any]) -> bool:
-        if not self.url or urlparse(self.url).scheme not in ("http", "https"):
+        parsed = urlparse(self.url)
+        if not self.url or parsed.scheme not in ("http", "https") or not parsed.netloc:
             return False
         body = {
             "event": "homevoice.tier2_confirm",

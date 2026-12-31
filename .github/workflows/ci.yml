@@ -29,6 +29,9 @@ jobs:
       - name: Privacy and secret scan
         run: python -X utf8 tools/check_privacy.py
 
+      - name: Deployment readiness doctor check
+        run: python -X utf8 tools/doctor.py
+
       - name: Run main unit tests
         run: python -W error::ResourceWarning -X utf8 -m unittest discover -s tests -v
 

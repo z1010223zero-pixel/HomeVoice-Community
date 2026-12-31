@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 from http.client import HTTPException
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from .security import DeviceSpec
 
@@ -192,6 +193,14 @@ class MockHomeExecutor:
             return result
 
 
+MAX_HA_RESPONSE_BYTES = 1_048_576
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class HomeAssistantExecutor:
     """Minimal stdlib Home Assistant REST executor. Tokens never leave this class."""
 
@@ -205,7 +214,10 @@ class HomeAssistantExecutor:
     ) -> None:
         if not base_url or not token:
             raise ValueError("HA_URL and HA_TOKEN are required for HomeAssistantExecutor")
-        self.base_url = base_url.rstrip("/")
+        parsed = urlparse(base_url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("HA_URL must be an http:// or https:// URL with a valid host")
+        self.base_url = base_url.strip().rstrip("/")
         self._token = token
         self._devices = devices
         self.timeout_sec = timeout_sec
@@ -219,11 +231,16 @@ class HomeAssistantExecutor:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout_sec) as resp:
-                raw = resp.read().decode("utf-8")
+            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout or self.timeout_sec) as resp:
+                raw_bytes = resp.read(MAX_HA_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_HA_RESPONSE_BYTES:
+                    raise RuntimeError("Home Assistant response too large")
+                raw = raw_bytes.decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Home Assistant HTTP {exc.code} on {path}") from None
+            with exc:
+                code = exc.code
+            raise RuntimeError(f"Home Assistant HTTP {code} on {path}") from None
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Home Assistant unreachable: {exc.reason}") from None
 

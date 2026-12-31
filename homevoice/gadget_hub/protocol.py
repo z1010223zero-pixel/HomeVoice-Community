@@ -175,6 +175,8 @@ def parse_push_request(body: dict[str, Any], *, default_push_id: str) -> Proacti
     if card is not None:
         if not isinstance(card, dict):
             raise ValueError("card must be a JSON object")
+        if str(card.get("kind", "")).strip().lower() == "confirm_tier2":
+            raise ValueError("proactive push cannot use confirm_tier2 card")
         if "ttl_s" in card and (type(card["ttl_s"]) is not int or not (1 <= card["ttl_s"] <= 86400)):
             raise ValueError("card.ttl_s must be an integer in [1, 86400]")
     audio_b64 = body.get("audio_b64")
@@ -270,7 +272,17 @@ def build_proactive_push(req: ProactivePushRequest) -> dict[str, Any]:
         "speak_text": req.speak_text,
     }
     if req.card is not None:
-        payload["card"] = dict(req.card)
+        kind = str(req.card.get("kind", "info")).strip()
+        if kind.lower() == "confirm_tier2":
+            raise ValueError("proactive push cannot use confirm_tier2 card")
+        safe_card: dict[str, Any] = {
+            "card_id": str(req.card.get("card_id", req.push_id)),
+            "kind": kind or "info",
+            "title": str(req.card.get("title", "")),
+            "body": str(req.card.get("body", "")),
+            "ttl_s": int(req.card.get("ttl_s", 300)),
+        }
+        payload["card"] = safe_card
     return payload
 
 

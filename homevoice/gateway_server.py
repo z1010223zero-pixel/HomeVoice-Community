@@ -491,8 +491,23 @@ def create_server(
         orchestrator.alert_sender = AuxiliaryAlertSender(orchestrator.alert_sender, screen_sender)
 
     class Handler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(15.0)
+
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def _origin_allowed(self) -> bool:
+            if api_token:
+                return True
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            parsed_origin = urlparse(origin.strip())
+            if parsed_origin.scheme not in ("http", "https") or not parsed_origin.hostname:
+                return False
+            return _is_loopback_host(parsed_origin.hostname)
 
         def _authorized(self) -> bool:
             if not api_token:
@@ -508,6 +523,14 @@ def create_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                )
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -528,6 +551,9 @@ def create_server(
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                     return
+                if not self._origin_allowed():
+                    _send_json(self, 403, {"ok": False, "error": "cross_origin_forbidden"})
+                    return
                 try:
                     sec_key = parse_upgrade_headers(self.headers)
                 except WebSocketProtocolError as exc:
@@ -547,6 +573,7 @@ def create_server(
                     require_masked=True,
                     mask_outgoing=False,
                 )
+                ws_conn.set_timeout(None)
                 hub.handle_connection(ws_conn)
                 self.close_connection = True
                 return
@@ -554,6 +581,9 @@ def create_server(
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                     return
+                if not self._origin_allowed():
+                    _send_json(self, 403, {"ok": False, "error": "cross_origin_forbidden"})
+                    return
                 try:
                     sec_key = parse_upgrade_headers(self.headers)
                 except WebSocketProtocolError as exc:
@@ -573,6 +603,7 @@ def create_server(
                     require_masked=True,
                     mask_outgoing=False,
                 )
+                ws_conn.set_timeout(None)
                 handle_open_xiaoai_connection(hub, ws_conn, self.headers)
                 self.close_connection = True
                 return
@@ -580,6 +611,9 @@ def create_server(
                 if not self._authorized():
                     _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                     return
+                if not self._origin_allowed():
+                    _send_json(self, 403, {"ok": False, "error": "cross_origin_forbidden"})
+                    return
                 try:
                     sec_key = parse_upgrade_headers(self.headers)
                 except WebSocketProtocolError as exc:
@@ -599,6 +633,7 @@ def create_server(
                     require_masked=True,
                     mask_outgoing=False,
                 )
+                ws_conn.set_timeout(None)
                 handle_xiaozhi_connection(hub, ws_conn, self.headers)
                 self.close_connection = True
                 return
@@ -642,14 +677,20 @@ def create_server(
             is_device_route = parsed.path.startswith("/v1/devices/") and (
                 parsed.path.endswith("/push") or parsed.path.endswith("/dnd") or parsed.path.endswith("/tool")
             )
-            if (
+            is_known_route = (
                 parsed.path in ("/v1/chat", "/v1/chat/completions", "/v1/action", "/v1/push")
                 or parsed.path.startswith("/v1/confirm/")
                 or is_device_route
-            ):
-                if not self._authorized():
-                    _send_json(self, 401, {"ok": False, "error": "unauthorized"})
-                    return
+            )
+            if not is_known_route:
+                _send_json(self, 404, {"ok": False, "error": "not_found"})
+                return
+            if not self._authorized():
+                _send_json(self, 401, {"ok": False, "error": "unauthorized"})
+                return
+            if not self._origin_allowed():
+                _send_json(self, 403, {"ok": False, "error": "cross_origin_forbidden"})
+                return
             try:
                 body = _read_json(self)
             except (ValueError, UnicodeDecodeError) as exc:

@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from .base import BrainMode, BrainTurnResult, ToolCall
 
@@ -66,15 +67,27 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+MAX_LLM_RESPONSE_BYTES = 1_048_576
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _default_http_post(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float) -> dict[str, Any]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_LLM_RESPONSE_BYTES:
+                raise RuntimeError("LLM response too large")
+            return json.loads(raw_bytes.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:200]
-        raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from None
+        with exc:
+            code = exc.code
+        raise RuntimeError(f"LLM HTTP {code}") from None
     except urllib.error.URLError as exc:
         raise RuntimeError(f"LLM request failed: {exc.reason}") from None
 
@@ -105,7 +118,10 @@ class OpenAICompatibleBrain:
             base_url
             or (os.getenv(preset.base_url_env) if preset.base_url_env else None)
             or preset.base_url
-        ).rstrip("/")
+        ).strip().rstrip("/")
+        parsed = urlparse(self.base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("LLM base_url must be an http:// or https:// URL with a valid host")
         self.model = (
             model
             or (os.getenv(preset.model_env) if preset.model_env else None)

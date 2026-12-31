@@ -11,6 +11,15 @@ data class Budget(val animation: Boolean, val vision: Boolean, val heavyWake: Bo
     fun limited(low: Boolean) = if (low) Budget(false, false, false) else this
 }
 
+fun normalizeCertPin(raw: String): String {
+    if (raw.trim().isEmpty()) return ""
+    val clean = raw.replace(":", "").replace(" ", "").trim().uppercase(java.util.Locale.ROOT)
+    require(clean.length == 64 && clean.all { it in '0'..'9' || it in 'A'..'F' }) {
+        "invalid SHA-256 fingerprint"
+    }
+    return clean
+}
+
 fun batteryStatus(present: Boolean, percent: Int, tempTenths: Int?): String {
     if (!present || percent < 0) return "无电池传感器"
     val tempText = if (tempTenths == null) "温度未知" else "${tempTenths / 10.0}°C"

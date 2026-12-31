@@ -10,10 +10,17 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.net.URI
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class Connection(val link: Link, val key: String, val address: String,
-                 val id: String, val room: String, val options: Budget) {
+                 val id: String, val room: String, val options: Budget,
+                 val certSha256: String = "") {
     fun request(): Request {
         require(key.isNotBlank() && key.all { it.code in 33..126 })
         val path = when (link) {
@@ -21,6 +28,7 @@ class Connection(val link: Link, val key: String, val address: String,
                 val uri = URI(it)
                 require(uri.scheme == "wss" && uri.host != null && uri.userInfo == null &&
                     uri.query == null && uri.fragment == null && uri.path == "/v1/gadget/ws")
+                normalizeCertPin(certSha256)
             }
             Link.OPENAI -> "wss://api.openai.com/v1/realtime?model=gpt-realtime"
             Link.GEMINI -> "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -42,17 +50,50 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
     private val wire = Wire(cfg.id, cfg.room)
     private val hub = cfg.link == Link.HUB
     private val audio = Audio(if (hub) 16000 else 24000) { fail() }
-    private val client = OkHttpClient.Builder().followRedirects(false)
-        .pingInterval(20, TimeUnit.SECONDS).build()
+    private val client = buildClient()
     private lateinit var ws: WebSocket
     @Volatile private var closed = false
     @Volatile private var ready = false
     @Volatile private var sending = false
     @Volatile private var muted = false
     @Volatile private var last = 0L
+    private var pushSilenced = false
+    private var activeConfirmUntil = 0L
     private var current = Face.IDLE
     private var detector: WakeDetector? = null
     val aec get() = audio.aec
+
+    private fun buildClient(): OkHttpClient {
+        val builder = OkHttpClient.Builder().followRedirects(false)
+            .pingInterval(20, TimeUnit.SECONDS)
+        if (cfg.link != Link.HUB) return builder.build()
+        val pinHex = normalizeCertPin(cfg.certSha256)
+        if (pinHex.isEmpty()) return builder.build()
+        val expected = ByteArray(32) { i -> pinHex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        fun matches(cert: X509Certificate): Boolean =
+            MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(cert.encoded), expected)
+        val trustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {
+                throw CertificateException("client auth unsupported")
+            }
+            override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
+                if (chain.isEmpty() || !matches(chain[0])) {
+                    throw CertificateException("certificate SHA-256 pin mismatch")
+                }
+            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        val sslContext = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf<TrustManager>(trustManager), null)
+        }
+        return builder
+            .sslSocketFactory(sslContext.socketFactory, trustManager)
+            .hostnameVerifier { _, session ->
+                val leaf = runCatching { session.peerCertificates.firstOrNull() as? X509Certificate }.getOrNull()
+                leaf != null && matches(leaf)
+            }
+            .build()
+    }
 
     fun start() {
         ws = client.newWebSocket(cfg.request(), this)
@@ -127,6 +168,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
         if (!ready || closed) return
         audio.flush()
         muted = false
+        pushSilenced = false
         last = elapsedRealtime()
         if (hub) send(wire.wake(source))
         sending = true
@@ -139,6 +181,9 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
         audio.flush()
         if (hub) send(wire.event("barge_in").put("reason", "user_speech"))
         if (cfg.link == Link.OPENAI && current == Face.SPEAKING) send(obj("type" to "response.cancel"))
+        if (cfg.link == Link.GEMINI && current == Face.SPEAKING) send(
+            obj("clientContent" to obj("turns" to org.json.JSONArray(), "turnComplete" to true))
+        )
         face(Face.LISTENING)
     }
 
@@ -159,6 +204,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
     fun action(card: Card, approve: Boolean, code: String) {
         require(hub && ready && !closed)
         send(card.decide(approve, code, elapsedRealtime()))
+        activeConfirmUntil = 0L
     }
 
     fun image(jpeg: ByteArray) {
@@ -189,7 +235,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
                 wire.avatar(m.getString("state"))
                 face(wire.state)
                 if (current == Face.IDLE) sending = false
-                if (current == Face.SPEAKING && !wire.dnd) muted = false
+                if (current == Face.SPEAKING && !pushSilenced) muted = false
             }
             "tts_stop" -> if (m.optString("turn_id", wire.turn) == wire.turn &&
                 m.optString("session_id", wire.session) == wire.session) {
@@ -197,13 +243,26 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
                 muted = true
                 face(Face.LISTENING)
             }
-            "ui_card" -> display(Card(m, elapsedRealtime()))
+            "ui_card" -> {
+                val now = elapsedRealtime()
+                val kind = m.optString("kind").lowercase(java.util.Locale.ROOT)
+                if (kind == "confirm_tier2") {
+                    val card = Card(m, now)
+                    activeConfirmUntil = card.expires
+                    display(card)
+                } else if (now >= activeConfirmUntil) {
+                    display(Card(m, now))
+                }
+            }
             "proactive_push" -> {
                 val speak = wire.push(m) ?: return
+                pushSilenced = !speak
                 muted = !speak
                 if (muted) audio.flush() else face(Face.ALERT)
-                val card = m.optJSONObject("card") ?: obj("body" to m.optString("speak_text"))
-                display(Card(card, elapsedRealtime()))
+                if (elapsedRealtime() >= activeConfirmUntil) {
+                    val card = m.optJSONObject("card") ?: obj("body" to m.optString("speak_text"))
+                    display(Card(card, elapsedRealtime()))
+                }
             }
         }
     }
