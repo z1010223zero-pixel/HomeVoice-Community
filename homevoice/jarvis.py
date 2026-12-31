@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 from .brains.base import HOMEVOICE_TOOLS, ToolCall, VoiceBrain
 from .executors import DeviceExecutor
-from .parser import guard_control_intent, is_fault_symptom_only, parse as parse_local_command
+from .parser import RoomTargets, guard_control_intent, is_fault_symptom_only, parse as parse_local_command
 from .security import AuditLog, ConfirmationStore, JarvisConfig, SecurityPolicy, Tier
 
 AlertSender = Callable[[dict[str, Any]], bool]
@@ -41,6 +41,7 @@ class JarvisOrchestrator:
         self.audit = AuditLog(audit_path)
         self.alert_sender = alert_sender
         self.alias_map = config.alias_map()
+        self._room_targets = RoomTargets(config.devices)
         self._configured_rooms = frozenset(spec.room for spec in config.devices.values() if spec.room)
         self.brain_calls = 0
         self._lock = threading.Lock()
@@ -376,7 +377,9 @@ class JarvisOrchestrator:
             }
 
         # Step 0: Global pre-brain safety guard (negation, tentative questions, unconfigured rooms).
-        guard_route, guard_reason = guard_control_intent(cleaned, self.alias_map, self._configured_rooms)
+        guard_route, guard_reason = guard_control_intent(
+            cleaned, self.alias_map, self._configured_rooms, self._room_targets
+        )
         if guard_route == "reject":
             self.audit.append(
                 actor=actor,
@@ -406,7 +409,7 @@ class JarvisOrchestrator:
             )
             if guard_reason and guard_reason.startswith("not_configured:"):
                 room = guard_reason.split(":", 1)[1]
-                reply = f"未配置「{room}」的设备，已拒绝跨房间猜测，不会执行任何操作。"
+                reply = f"「{room}」未配置所请求的设备，已拒绝跨房间猜测，不会执行任何操作。"
             else:
                 reply = "检测到疑问或试探表达，为避免误操作，请明确说出指令后再执行。"
             return {

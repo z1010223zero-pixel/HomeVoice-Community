@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!tools/
+!tools/*.py
+!homevoice/
+!tools/
+!tools/*.py
+!homevoice/**/*.py
+!examples/
+!examples/demo.json
+!examples/alternate.json
+!examples/jarvis.example.json

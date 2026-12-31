@@ -70,10 +70,35 @@ def _has_control_intent(text: str, aliases: dict[str, list[str]]) -> bool:
     return False
 
 
+class RoomTargets:
+    """Index room-qualified aliases and common device names once per configuration."""
+
+    def __init__(self, devices):
+        categories = {"light": "灯", "climate": "空调"}
+        self.rooms = {"灯": set(), "空调": set(), "电视": set()}
+        for entity_id, spec in devices.items():
+            names = {alias.removeprefix(spec.room).casefold() for alias in spec.aliases}
+            category = categories.get(entity_id.partition(".")[0])
+            if entity_id.startswith(("remote.", "media_player.")) and any("电视" in n for n in names):
+                names.add("电视")
+            if category:
+                names.add(category)
+            for name in names:
+                if name:
+                    self.rooms.setdefault(name, set()).add(spec.room)
+        # Prefer a specific alias such as 电视柜灯 over its component words.
+        keys = sorted(self.rooms, key=len, reverse=True)
+        self.pattern = re.compile("|".join(map(re.escape, keys)))
+
+    def missing(self, text: str, room: str) -> bool:
+        return any(room not in self.rooms[m.group()] for m in self.pattern.finditer(text.casefold()))
+
+
 def guard_control_intent(
     text: str,
     aliases: dict[str, list[str]],
     configured_rooms: set[str] | frozenset[str] | None = None,
+    room_targets: RoomTargets | None = None,
 ) -> tuple[str, str | None]:
     """Global pre-brain safety guard for negation, tentative questions, and unconfigured rooms.
 
@@ -101,7 +126,12 @@ def guard_control_intent(
     # 3. Unconfigured rooms never fall back to another room's device.
     if configured_rooms is not None:
         rooms_set = set(configured_rooms)
-        for room in extract_mentioned_rooms(cleaned):
+        mentioned = extract_mentioned_rooms(cleaned)
+        if room_targets is not None:
+            mentioned.extend(r for r in sorted(rooms_set) if r in cleaned and r not in mentioned)
+        for room in mentioned:
+            if room_targets is not None and room_targets.missing(cleaned, room):
+                return "clarify", f"not_configured:{room}"
             if room not in rooms_set and not any(room in alias for alias in aliases):
                 return "clarify", f"not_configured:{room}"
 

@@ -1,7 +1,12 @@
 services:
   homevoice-gateway:
     build: .
-    container_name: homevoice-gateway
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
     restart: unless-stopped
     env_file:
       - path: .env
@@ -15,7 +20,6 @@ services:
     ports:
       - "127.0.0.1:18780:18780"
     volumes:
-      - ./examples:/app/examples:ro
       - homevoice_data:/data
 
 volumes:

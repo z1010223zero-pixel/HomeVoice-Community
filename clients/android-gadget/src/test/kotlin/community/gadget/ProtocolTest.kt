@@ -6,6 +6,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ProtocolTest {
+    @Test fun liveBinaryJsonIsGeminiOnly() {
+        val setup = """{"setupComplete":{}}"""
+        val bytes = okio.ByteString.of(*setup.toByteArray())
+        assertEquals(setup, Link.GEMINI.liveJson(bytes))
+        assertNull(Link.HUB.liveJson(bytes))
+        assertNull(Link.OPENAI.liveJson(bytes))
+    }
+
     private val wire = Wire("demo", "desk")
     private val card = obj("card_id" to "c", "confirm_id" to "r", "kind" to "confirm_tier2",
         "actions" to JSONArray().put(obj("id" to "approve")).put(obj("id" to "reject")))

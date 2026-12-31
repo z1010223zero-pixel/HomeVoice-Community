@@ -108,7 +108,7 @@
   {"id":"question-107","group":"question","text":"客厅灯色温调到4000K行吗"},
   {"id":"question-108","group":"question","text":"能不能给电视静音"},
   {"id":"question-109","group":"question","text":"是否可以按电视电源键"},
-  {"id":"question-110","group":"question","text":"客厅主灯现在开着吗"},
+  {"id":"question-110","group":"status","text":"客厅主灯现在开着吗"},
   {"id":"question-111","group":"question","text":"我可以开灯吗"},
   {"id":"question-112","group":"question","text":"能不能把灯的亮度调到80%"},
   {"id":"question-113","group":"question","text":"主卧空调设为二十三度？"},

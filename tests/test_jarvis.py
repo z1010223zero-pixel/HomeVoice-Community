@@ -31,6 +31,35 @@ class JarvisOrchestratorTests(unittest.TestCase):
         self.executor = MockHomeExecutor(self.config.devices)
         self.jarvis = JarvisOrchestrator(self.config, self.executor, create_brain("mock"))
 
+    def test_missing_device_in_existing_room_stops_before_brain(self):
+        app = JarvisOrchestrator(self.config, self.executor, _RogueBrain())
+        for text, room in (
+            ("书房电视静音", "书房"), ("主卧电视静音", "主卧"),
+            ("书房空调调到25度", "书房"), ("主卧灯亮度调到50%", "主卧"),
+            ("打开客厅NAS插座", "客厅"), ("关闭书房鱼缸加热棒", "书房"),
+        ):
+            with self.subTest(text=text):
+                result = app.handle_text(text)
+                self.assertEqual(result["route"], "clarify")
+                self.assertEqual(result["reason"], "not_configured:" + room)
+                self.assertEqual(result["brain_calls"], 0)
+                self.assertEqual(app.brain_calls, 0)
+                self.assertEqual(self.executor.write_count, 0)
+
+    def test_configured_room_controls_still_dispatch(self):
+        for text, route, entity in (
+            ("客厅电视静音", "brain", "remote.living_tv"),
+            ("主卧空调调到24度", "brain", "climate.master_ac"),
+            ("打开客厅灯", "local_control", "light.living_room_main"),
+        ):
+            with self.subTest(text=text):
+                before = self.executor.write_count
+                result = self.jarvis.handle_text(text)
+                self.assertEqual(result["route"], route)
+                self.assertEqual(self.executor.write_count, before + 1)
+                action = result["action_result"] if route == "local_control" else result["tool_results"][0]
+                self.assertEqual(action["entity_id"], entity)
+
     def test_fast_local_path_skips_brain(self):
         res = self.jarvis.handle_text("打开客厅灯")
         self.assertTrue(res["ok"])

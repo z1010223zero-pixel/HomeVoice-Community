@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -38,7 +42,7 @@ jobs:
         run: python -X utf8 -m unittest discover -s bridges/xiaoai -v
 
       - name: Run Chinese routing benchmark
-        run: python -X utf8 tools/eval_benchmark.py
+        run: python -X utf8 tools/eval_benchmark.py --strict
 
   android-build:
     runs-on: ubuntu-latest
@@ -68,3 +72,45 @@ jobs:
           name: homevoice-android-gadget-debug
           path: clients/android-gadget/build/outputs/apk/debug/*.apk
           retention-days: 14
+          if-no-files-found: error
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify versions and documentation
+        run: |
+          python -X utf8 tools/verify_release.py
+          python -X utf8 tools/doctor.py
+      - name: Build and install from wheel outside the checkout
+        run: |
+          python -m pip wheel --no-deps . -w dist
+          python -m pip install --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          examples="$(python -c 'import sysconfig; print(sysconfig.get_path("data"))')/share/homevoice/examples"
+          homevoice --config "$examples/demo.json" "打开客厅灯" | python -c 'import json,sys; assert json.load(sys.stdin)["readback"] == "on"'
+          homevoice-gateway --help
+          homevoice-mcp --help
+          python -m pip check
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose and test mock authentication
+        run: |
+          docker compose config --quiet
+          token="$(openssl rand -hex 32)"
+          printf 'HOMEVOICE_API_TOKEN=%s\nHOMEVOICE_ALLOW_UNAUTHENTICATED_MOCK_DEMO=false\n' "$token" > .env
+          docker compose up --build -d --wait --wait-timeout 90
+          base=http://127.0.0.1:18780
+          curl -fsS "$base/health" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["ok"] and d["audit_valid"] and d["executor"] == d["brain"] == "mock"'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/v1/gadgets")" = 401
+          curl -fsS -H "Authorization: Bearer $token" "$base/v1/gadgets" >/dev/null
+          docker compose exec -T homevoice-gateway sh -ec 'test "$(id -u)" != 0 && test -w /data && test ! -e /app/.env'
+      - if: always()
+        run: docker compose down -v
