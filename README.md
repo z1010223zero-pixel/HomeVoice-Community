@@ -2,7 +2,7 @@
 
 **用闲置 Android 手机接入实时语音，或通过自托管网关把中文指令交给 Home Assistant。**
 
-[版本 0.2.0](CHANGELOG.md) · [Python ≥ 3.10](pyproject.toml) · [MIT](LICENSE) · [安全指南](SECURITY.md) · [发布与回滚](docs/RELEASE.md)
+[版本 0.2.0](CHANGELOG.md) · [Python ≥ 3.10](pyproject.toml) · [MIT](LICENSE) · [安全指南](SECURITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布与回滚](docs/RELEASE.md)
 
 | 想做什么 | 从哪里开始 | 需要准备 |
 | --- | --- | --- |
