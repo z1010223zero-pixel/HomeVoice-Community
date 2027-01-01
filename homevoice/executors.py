@@ -46,21 +46,25 @@ def _number(value):
     return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
-def _valid(service, params):
+def _valid(entity_id, service, params):
     if service not in _FIELDS:
         return False
     if params.keys() - {"entity_id", "service"} - _FIELDS[service]:
         return False
     if service == "set_temperature":
-        return _number(params.get("temperature"))
+        # Policy may narrow this configurable range (default 16..30).
+        temp = params.get("temperature")
+        return entity_id.startswith("climate.") and type(temp) is int and 10 <= temp <= 35
     if service == "send_command":
         command = params.get("command")
-        return isinstance(command, str) and bool(command.strip())
+        return entity_id.startswith("remote.") and isinstance(command, str) and bool(command.strip())
+    if ("brightness_pct" in params or "kelvin" in params) and not entity_id.startswith("light."):
+        return False
     if "brightness_pct" in params and not (
-        _number(params["brightness_pct"]) and 1 <= params["brightness_pct"] <= 100
+        type(params["brightness_pct"]) is int and 1 <= params["brightness_pct"] <= 100
     ):
         return False
-    return "kelvin" not in params or (_number(params["kelvin"]) and params["kelvin"] > 0)
+    return "kelvin" not in params or (type(params["kelvin"]) is int and 2700 <= params["kelvin"] <= 6500)
 
 
 def _verify(entity_id, service, params, snapshot):
@@ -165,7 +169,7 @@ class MockHomeExecutor:
             if snapshot is None:
                 return _result(entity_id, service, False, "unverifiable", error="device_not_found")
 
-            if not _valid(service, params):
+            if not _valid(entity_id, service, params):
                 return _result(entity_id, service, False, "unverifiable", error="invalid_command")
             attrs = snapshot["attributes"]
             if service == "turn_on":
@@ -295,7 +299,7 @@ class HomeAssistantExecutor:
         if not isinstance(entity_id, str) or not _ENTITY_RE.fullmatch(entity_id):
             return _result("", service, False, "unverifiable", error="invalid_entity_id")
         domain = entity_id.split(".", 1)[0]
-        if not _valid(service, params):
+        if not _valid(entity_id, service, params):
             return _result(entity_id, service, False, "unverifiable", error="invalid_command")
         fields = _FIELDS[service]
         payload = {"entity_id": entity_id}
