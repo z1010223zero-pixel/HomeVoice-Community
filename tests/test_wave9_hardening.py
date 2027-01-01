@@ -358,6 +358,8 @@ class Wave9HardeningTests(unittest.TestCase):
 
             def do_POST(self):  # noqa: N802
                 seen_paths.append(self.path)
+                # Closing with unread request bytes can reset the socket before the 302 arrives.
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 self.send_response(302)
                 self.send_header("Location", "/target")
                 self.end_headers()

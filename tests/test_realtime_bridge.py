@@ -161,6 +161,67 @@ def _wait_online(hub: GadgetHub, device_id: str, timeout: float = 2.0) -> None:
 
 
 class RealtimeBridgeTests(unittest.TestCase):
+    def test_disconnect_during_uplink_reaps_session_before_bridge_shutdown(self):
+        config = load_jarvis_config(Path("examples/jarvis.example.json"))
+        brain = DoubaoRealtimeBrain(DoubaoRealtimeConfig(app_id="demo", access_token="demo"))
+        orch = JarvisOrchestrator(config, MockHomeExecutor(config.devices), brain)
+        uplink, receiving, released = threading.Event(), threading.Event(), threading.Event()
+
+        class Upstream:
+            async def send(self, data):
+                if decode_realtime_frame(data)["event_id"] == EVENT_TASK_REQUEST:
+                    uplink.set()
+
+            async def recv(self):
+                receiving.set()
+                await asyncio.Event().wait()
+
+        @asynccontextmanager
+        async def connector(_url, _headers):
+            try:
+                yield Upstream()
+            finally:
+                released.set()
+
+        bridge = GadgetRealtimeBridge(orch, connector=connector)
+        hub = GadgetHub(orch, realtime_bridge=bridge)
+        server = create_server(orch, host="127.0.0.1", port=0, api_token="demo", gadget_hub=hub)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        ws = connect_websocket("127.0.0.1", server.server_port, "/v1/gadget/ws",
+                               headers={"Authorization": "Bearer demo"})
+        self.addCleanup(ws.close)
+        ws.send_text(json.dumps(_android_hello("mid-turn")))
+        ws.recv_frame()
+        ws.send_binary(encode_audio_frame(AUDIO_PREFIX_UPLINK, b"\x01" * 640))
+        self.assertTrue(uplink.wait(3))
+        self.assertTrue(receiving.wait(3))
+        with bridge._lock:
+            session = bridge._sessions["mid-turn"]
+            loop, worker = bridge._loop, bridge._thread
+
+        ws.close(code=1000)
+        self.assertTrue(released.wait(3))
+
+        async def check_workers():
+            await asyncio.gather(session.task, return_exceptions=True)
+            return asyncio.all_tasks() - {asyncio.current_task()}
+
+        self.assertFalse(asyncio.run_coroutine_threadsafe(check_workers(), loop).result(timeout=3))
+        self.assertTrue(session.task.cancelled())
+        self.assertFalse(session.pending_uplink)
+        self.assertFalse(session.drain_scheduled)
+        self.assertFalse(bridge._sessions)
+        self.assertFalse(bridge._halted_gadgets)
+        self.assertEqual(hub.list_devices(), [])
+        # The shared loop belongs to the bridge, not to an individual turn.
+        bridge.close()
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(loop.is_closed())
+
     def test_pcm_frame_bytes_resample_and_event_normalization(self):
         self.assertEqual(pcm_frame_bytes(_DummyGadget("pcm_s16le", 16000, 1, 20)), 640)
         self.assertEqual(pcm_frame_bytes(_DummyGadget("pcm_s16le", 11025, 1, 20)), 440)
