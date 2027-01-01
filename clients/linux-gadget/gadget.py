@@ -175,13 +175,25 @@ async def session(ws, g, args, commands):
         stop(player)
 
 
+def live_token(address):
+    token = os.environ.get("GADGET_TOKEN", "")
+    try:
+        url = urlsplit(address)
+        if (url.scheme == "wss" and url.hostname and url.username is None
+                and url.port != 0 and not url.netloc.endswith(":")
+                and not any(c.isspace() or ord(c) < 32 or c in "\\?#\x7f" for c in address)
+                and token and all(33 <= ord(c) <= 126 for c in token)):
+            return token
+    except ValueError:
+        # URL parsing errors can include credentials or the original port.
+        pass
+    raise SystemExit("Use wss and a separate GADGET_TOKEN")
+
+
 async def live(args):
+    token = live_token(args.url)
     from websockets.asyncio.client import connect
     from websockets.exceptions import WebSocketException
-    token = os.environ.get("GADGET_TOKEN", "")
-    url = urlsplit(args.url)
-    if not token or url.scheme != "wss" or not url.hostname or url.username or url.query:
-        raise SystemExit("Use wss and a separate GADGET_TOKEN")
     commands = asyncio.StreamReader()
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(commands), sys.stdin)
@@ -212,8 +224,13 @@ async def reconnect(args, commands, connect, socket_error, token):
             return
 
 
+class ClientParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("invalid arguments; see --help")
+
+
 if __name__ == "__main__":
-    cli = argparse.ArgumentParser()
+    cli = ClientParser(allow_abbrev=False)
     modes = cli.add_mutually_exclusive_group(required=True)
     modes.add_argument("--mock-audio", action="store_true")
     modes.add_argument("--url")
