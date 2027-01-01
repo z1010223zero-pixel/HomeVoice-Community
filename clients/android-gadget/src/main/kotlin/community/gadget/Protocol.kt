@@ -73,6 +73,11 @@ class Wire(val id: String, val room: String) {
         return event("wake_detected").put("keyword", keyword).put("confidence", 1.0)
     }
 
+    fun bargeIn(): JSONObject {
+        state = Face.LISTENING
+        return event("barge_in").put("reason", "user_speech")
+    }
+
     fun avatar(value: String) {
         state = Face.valueOf(value.uppercase())
     }

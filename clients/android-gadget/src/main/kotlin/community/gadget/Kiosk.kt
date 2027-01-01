@@ -11,6 +11,9 @@ import android.view.*
 import android.widget.*
 import java.util.UUID
 
+internal fun Budget.kioskBudget(lowPower: Boolean, lowRam: Boolean, present: Boolean, temp: Int?) =
+    limited(lowPower || lowRam || (present && temp != null && temp >= 420))
+
 class Kiosk : Activity() {
     private val prefs by lazy { getSharedPreferences("ui", 0) }
     private val timer = Handler(Looper.getMainLooper())
@@ -214,9 +217,8 @@ class Kiosk : Activity() {
     }
 
     private fun budget() = Budget(prefs.getBoolean("motion", true), prefs.getBoolean("vision", false),
-        prefs.getBoolean("heavy", false)).limited(prefs.getBoolean("low", false) ||
-        getSystemService(ActivityManager::class.java).isLowRamDevice ||
-        (Station.hasBattery && (Station.temp ?: Int.MIN_VALUE) >= 420))
+        prefs.getBoolean("heavy", false)).kioskBudget(prefs.getBoolean("low", false),
+        getSystemService(ActivityManager::class.java).isLowRamDevice, Station.hasBattery, Station.temp)
 
     private fun settings() {
         val keys = listOf("low", "motion", "vision", "heavy", "boot")
