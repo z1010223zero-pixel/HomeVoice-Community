@@ -6,15 +6,57 @@ import android.os.*
 import android.os.SystemClock.elapsedRealtime
 import java.io.File
 
-object Station {
-    internal val reconnect = ReconnectBackoff()
-    var pending: Connection? = null
-    var active: Session? = null
+internal class VoiceState {
+    val reconnect = ReconnectBackoff()
     var card: Card? = null
     var face = Face.IDLE
+        private set
     var note = "请选择模式并连接"
+        private set
     var starts = 0
+        private set
     var failures = 0
+        private set
+    private var running = false
+
+    fun begin() {
+        running = true
+        starts++
+        card = null
+        face = Face.IDLE
+        note = "连接中"
+    }
+
+    fun connected(next: Face) {
+        if (!running) return
+        reconnect.reset()
+        face = next
+        note = "已连接"
+    }
+
+    fun stop(failureAt: Long? = null) {
+        if (!running) return
+        running = false
+        card = null
+        face = Face.IDLE
+        if (failureAt == null) {
+            note = "已停止"
+        } else {
+            reconnect.failed(failureAt)
+            failures++
+            note = "连接或音频异常 · 请检查配置并重连"
+        }
+    }
+}
+
+object Station {
+    internal val voice = VoiceState()
+    internal val reconnect get() = voice.reconnect
+    var card by voice::card
+    val face get() = voice.face
+    val note get() = voice.note
+    var pending: Connection? = null
+    var active: Session? = null
     var bootRestored = false
     var hasBattery = false
     var pct = -1
@@ -36,7 +78,7 @@ object Station {
             "2 低功耗唤醒 1m/2m 待测",
             "3 重启恢复入口 ${if (bootRestored) "已打开" else "待测"}",
             "4 AEC ${active?.aec ?: "未连接"} · 打断延迟待测",
-            "5 会话启动 $starts · 异常 $failures · 20轮切换待测",
+            "5 会话启动 ${voice.starts} · 异常 ${voice.failures} · 20轮切换待测",
             "6 ${batteryStatus(hasBattery, pct, temp)} · 插电 $plugged · 每小时变化待测",
             "7 RSS $rss · 进程均值 %.1f%% 单核 · 空闲基线待测".format(usage),
             "8 API ${Build.VERSION.SDK_INT} · ROM 保活待测"
@@ -82,18 +124,12 @@ class VoiceService : Service() {
             return START_NOT_STICKY
         }
         startForeground(1, notice("麦克风会话运行中 · 点按查看"))
-        Station.active?.close()
-        Station.card = null
-        Station.starts++
-        Station.note = "连接中"
-        Station.active = Session(cfg, {
-            Station.reconnect.reset()
-            Station.face = it
-            Station.note = "已连接"
-        }, { Station.card = it }, { failed() })
+        closeSession()
+        Station.voice.begin()
         try {
-            Station.active?.start()
-            timer.removeCallbacksAndMessages(null)
+            val session = Session(cfg, Station.voice::connected, { Station.card = it }, ::failed)
+            Station.active = session
+            session.start()
             timer.post(monitor)
         } catch (_: Exception) { failed() }
         return START_NOT_STICKY
@@ -107,25 +143,28 @@ class VoiceService : Service() {
         }
     }
 
-    private fun failed() {
+    private fun closeSession() {
+        timer.removeCallbacksAndMessages(null)
         Station.active?.close()
         Station.active = null
-        Station.reconnect.failed(elapsedRealtime())
-        Station.failures++
-        Station.note = "连接或音频异常 · 请检查配置并重连"
+    }
+
+    private fun failed() {
+        closeSession()
+        Station.voice.stop(elapsedRealtime())
         stopSelf()
     }
 
     override fun onDestroy() {
-        timer.removeCallbacksAndMessages(null)
-        Station.active?.close()
-        Station.active = null
-        Station.card = null
-        Station.face = Face.IDLE
-        if (!Station.note.contains("异常")) Station.note = "已停止"
+        closeSession()
+        Station.voice.stop()
         super.onDestroy()
     }
 }
+
+internal fun batteryPercent(present: Boolean, level: Int, scale: Int): Int =
+    if (!present || level < 0 || scale <= 0) -1
+    else (level * 100L / scale).coerceAtMost(100).toInt()
 
 fun Context.battery() {
     val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: run {
@@ -139,7 +178,8 @@ fun Context.battery() {
     val level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
     val scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
     val rawTemp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
-    if (!present || level < 0 || scale <= 0) {
+    val percent = batteryPercent(present, level, scale)
+    if (percent < 0) {
         Station.hasBattery = false
         Station.pct = -1
         Station.temp = null
@@ -147,7 +187,7 @@ fun Context.battery() {
         return
     }
     Station.hasBattery = true
-    Station.pct = (level * 100 / scale).coerceIn(0, 100)
+    Station.pct = percent
     Station.temp = if (rawTemp == Int.MIN_VALUE) null else rawTemp
     Station.plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
 }

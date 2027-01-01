@@ -26,11 +26,17 @@ def config(file):
         values[name] = value.strip()
     if values.keys() != fields:
         raise ValueError("incomplete settings")
-    url = urlsplit(values["GATEWAY_URL"])
-    if (url.scheme != "https" or not url.hostname or url.username is not None
-            or url.path not in ("", "/") or url.fragment or url.query):
-        raise ValueError("HTTPS gateway origin required")
-    return values
+    origin = values["GATEWAY_URL"]
+    try:
+        url = urlsplit(origin)
+        if (url.scheme == "https" and url.hostname and url.username is None
+                and url.path in ("", "/") and url.port != 0 and not url.netloc.endswith(":")
+                and not any(c.isspace() or ord(c) < 32 or c in "\\?#\x7f" for c in origin)):
+            return values
+    except ValueError:
+        # Never forward parser diagnostics containing the supplied origin.
+        pass
+    raise ValueError("HTTPS gateway origin required")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -183,8 +189,13 @@ async def _run(values, credentials):
         await asyncio.sleep(2.5 * (2 ** failures))
 
 
+class BridgeParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("invalid arguments; see --help")
+
+
 if __name__ == "__main__":
-    cli = argparse.ArgumentParser()
+    cli = BridgeParser(allow_abbrev=False)
     cli.add_argument("--enable-cloud", action="store_true")
     if not cli.parse_args().enable_cloud:
         cli.exit(message="Cloud bridge disabled.\n")
