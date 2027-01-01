@@ -183,7 +183,15 @@ async def live(args):
     if not token or url.scheme != "wss" or not url.hostname or url.username or url.query:
         raise SystemExit("Use wss and a separate GADGET_TOKEN")
     commands = asyncio.StreamReader()
-    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(commands), sys.stdin)
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(commands), sys.stdin)
+    try:
+        await reconnect(args, commands, connect, WebSocketException, token)
+    finally:
+        transport.close()
+
+
+async def reconnect(args, commands, connect, socket_error, token):
     g, delay = Gadget(), 1
     while True:
         connected_at = None
@@ -192,7 +200,7 @@ async def live(args):
                                ping_interval=None, max_size=65536) as ws:
                 connected_at = g.clock()
                 await session(ws, g, args, commands)
-        except (WebSocketException, OSError, ValueError, asyncio.IncompleteReadError):
+        except (socket_error, OSError, ValueError, asyncio.IncompleteReadError):
             # A welcome alone doesn't prove stability. Require one heartbeat interval.
             if g.ready and connected_at is not None and g.clock() - connected_at >= 20:
                 delay = 1

@@ -14,7 +14,28 @@ import java.util.UUID
 internal fun Budget.kioskBudget(lowPower: Boolean, lowRam: Boolean, present: Boolean, temp: Int?) =
     limited(lowPower || lowRam || (present && temp != null && temp >= 420))
 
+internal class KioskBattery {
+    private var temperature: Int? = null
+    private var full = false
+
+    fun update(present: Boolean, pct: Int, temp: Int?, plugged: Boolean) {
+        // Enter immediately, recover at 41°C / 98% to avoid sensor chatter.
+        temperature = when {
+            !present || temp == null -> null
+            (temperature ?: 0) >= 420 && temp in 411..419 -> 420
+            else -> temp
+        }
+        full = present && plugged && (pct >= 100 || (full && pct > 98))
+    }
+
+    fun budget(prefs: Budget, lowPower: Boolean, lowRam: Boolean) =
+        prefs.kioskBudget(lowPower, lowRam, temperature != null, temperature)
+
+    fun warning() = alarm(if (full) 100 else 0, temperature, full)
+}
+
 class Kiosk : Activity() {
+    private val batteryPolicy = KioskBattery()
     private val prefs by lazy { getSharedPreferences("ui", 0) }
     private val timer = Handler(Looper.getMainLooper())
     private lateinit var root: LinearLayout
@@ -107,7 +128,7 @@ class Kiosk : Activity() {
             val blink = budget().animation && revision % 12 == 0
             avatar.text = if (blink) "–  –" else face
             status.text = "$title · ${Station.note}"
-            val warn = alarm(Station.pct, Station.temp, Station.plugged, Station.hasBattery)
+            val warn = batteryPolicy.warning()
             warning.text = batteryStatus(Station.hasBattery, Station.pct, Station.temp) +
                 if (warn.isNotEmpty()) "    $warn" else ""
             start.text = if (Station.active == null) "选择模式并连接" else "切换连接"
@@ -218,9 +239,13 @@ class Kiosk : Activity() {
         }
     }
 
-    private fun budget() = Budget(prefs.getBoolean("motion", true), prefs.getBoolean("vision", false),
-        prefs.getBoolean("heavy", false)).kioskBudget(prefs.getBoolean("low", false),
-        getSystemService(ActivityManager::class.java).isLowRamDevice, Station.hasBattery, Station.temp)
+    private fun budget(): Budget {
+        batteryPolicy.update(Station.hasBattery, Station.pct, Station.temp, Station.plugged)
+        val prefsBudget = Budget(prefs.getBoolean("motion", true), prefs.getBoolean("vision", false),
+            prefs.getBoolean("heavy", false))
+        return batteryPolicy.budget(prefsBudget, prefs.getBoolean("low", false),
+            getSystemService(ActivityManager::class.java).isLowRamDevice)
+    }
 
     private fun settings() {
         val keys = listOf("low", "motion", "vision", "heavy", "boot")
