@@ -47,13 +47,12 @@ class Audio(private val rate: Int, private val fail: () -> Unit) {
         }
     }
 
-    fun play(bytes: ByteArray) {
-        if (bytes.isEmpty() || bytes.size > 262144 || bytes.size % 2 != 0) return
+    fun play(bytes: ByteArray): Boolean {
+        if (!active || bytes.isEmpty() || bytes.size > 262144 || bytes.size % 2 != 0) return false
         val item = epoch to bytes
-        if (!out.offer(item)) {
-            out.poll()
-            out.offer(item)
-        }
+        if (out.offer(item)) return true
+        out.poll()
+        return out.offer(item)
     }
 
     fun flush() = synchronized(lock) {

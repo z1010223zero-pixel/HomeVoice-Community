@@ -44,6 +44,9 @@ class Connection(val link: Link, val key: String, val address: String,
 internal fun Link.liveJson(bytes: ByteString): String? =
     if (this == Link.GEMINI) bytes.utf8() else null
 
+internal fun Link.isHubDownlink(bytes: ByteString) =
+    this == Link.HUB && bytes.size == 641 && bytes[0].toInt() == 2
+
 class Session(private val cfg: Connection, private val status: (Face) -> Unit,
               private val display: (Card?) -> Unit, private val ended: () -> Unit) : WebSocketListener() {
     private val main = Handler(Looper.getMainLooper())
@@ -179,7 +182,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
         if (!ready || closed) return
         muted = true
         audio.flush()
-        if (hub) send(wire.event("barge_in").put("reason", "user_speech"))
+        if (hub) send(wire.bargeIn())
         if (cfg.link == Link.OPENAI && current == Face.SPEAKING) send(obj("type" to "response.cancel"))
         if (cfg.link == Link.GEMINI && current == Face.SPEAKING) send(
             obj("clientContent" to obj("turns" to org.json.JSONArray(), "turnComplete" to true))
@@ -214,9 +217,8 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
     }
 
     private fun play(data: ByteArray) {
-        if (muted || !ready) return
+        if (muted || !ready || !audio.play(data)) return
         last = elapsedRealtime()
-        audio.play(data)
         face(Face.SPEAKING)
     }
 
@@ -269,7 +271,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
 
     override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
         cfg.link.liveJson(bytes)?.let { return onMessage(webSocket, it) }
-        if (hub && bytes.size == 641 && bytes[0].toInt() == 2)
+        if (cfg.link.isHubDownlink(bytes))
             dispatch { play(bytes.substring(1).toByteArray()) }
     }
 
