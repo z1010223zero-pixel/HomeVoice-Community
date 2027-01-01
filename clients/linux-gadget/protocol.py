@@ -18,7 +18,7 @@ def hello(device, room):
 
 
 def pcm(direction, samples):
-    if direction not in (1, 2) or len(samples) != 640:
+    if type(direction) is not int or direction not in (1, 2) or len(samples) != 640:
         raise ValueError("expected 20 ms mono PCM16")
     return bytes([direction]) + samples
 
@@ -118,7 +118,7 @@ class Gadget:
             self.state = "listening"
             self.mark("stop")
         elif kind == "avatar_state":
-            if event["state"] not in ("idle", "listening", "thinking", "speaking", "alert"):
+            if event.get("state") not in ("idle", "listening", "thinking", "speaking", "alert"):
                 raise ValueError("unknown state")
             self.state = event["state"]
             if (self.state == "speaking" and self.turn and not self._push_silenced

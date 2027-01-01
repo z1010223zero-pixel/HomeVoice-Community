@@ -1,5 +1,6 @@
 """Send one text announcement. Deduplicate events in the calling workflow."""
 import argparse
+from contextlib import closing
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import json
 import os
@@ -7,13 +8,17 @@ from urllib.parse import quote, urlsplit
 
 
 def push(origin, device_id, token, text, idempotency_key, priority="normal"):
+    # urlsplit strips some control characters before validation.
+    if "\\" in origin or any(ord(c) <= 32 or ord(c) == 127 for c in origin):
+        raise ValueError("Invalid gateway origin")
     url = urlsplit(origin)
     local = url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")
     if (not local and url.scheme != "https") or not url.hostname or url.username is not None \
             or url.path not in ("", "/") or url.query or url.fragment:
         raise ValueError("Expected an HTTPS gateway origin or loopback HTTP")
     if not all(value.strip() for value in (device_id, token, text, idempotency_key)) \
-            or "/" in device_id or device_id in (".", ".."):
+            or "/" in device_id or device_id in (".", "..") \
+            or not token.isascii() or not token.isprintable() or " " in token:
         raise ValueError("Invalid push parameters")
     body = {
         "source_agent": "webhook",
@@ -23,18 +28,24 @@ def push(origin, device_id, token, text, idempotency_key, priority="normal"):
         "respect_dnd": True,
     }
     path = f"/v1/devices/{quote(device_id, safe='')}/push"
-    connection = (HTTPConnection if local else HTTPSConnection)(url.hostname, url.port, timeout=10)
+    transport = HTTPConnection if local else HTTPSConnection
+    port = url.port
     try:
-        connection.request("POST", path, json.dumps(body).encode(), {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        })
-        response = connection.getresponse()
-        if response.status != 200:
-            raise HTTPException(f"Push failed (HTTP {response.status})")
-        return json.load(response)
-    finally:
-        connection.close()
+        with closing(transport(url.hostname, port, timeout=10)) as connection:
+            connection.request("POST", path, json.dumps(body).encode(), {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            })
+            response = connection.getresponse()
+            if response.status == 200:
+                return json.load(response)
+            error = HTTPException(f"Push failed (HTTP {response.status})")
+    except TimeoutError:
+        error = TimeoutError("Push timed out")
+    except (HTTPException, OSError, ValueError):
+        error = HTTPException("Push request failed")
+    # Raw status lines and decoder errors can contain echoed credentials.
+    raise error
 
 
 def main():

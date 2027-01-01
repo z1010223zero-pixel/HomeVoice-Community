@@ -100,18 +100,45 @@ def describe(action):
     return f"{action['entity_id']}:{action['service']}({args})"
 
 
+def load_cases(path, groups):
+    cases = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cases, list):
+        raise ValueError("expected a list of benchmark cases")
+    seen = set()
+    for index, case in enumerate(cases, 1):
+        if not isinstance(case, dict):
+            raise ValueError(f"case {index}: expected an object")
+        fields = ["id", "group", "text"]
+        if case.get("group") == "repeat":
+            fields.append("turn_id")
+        for field in fields:
+            if not isinstance(case.get(field), str) or not case[field].strip():
+                raise ValueError(f"case {index}: missing or invalid {field}")
+        if case["id"] in seen:
+            raise ValueError(f"case {index}: duplicate case ID")
+        seen.add(case["id"])
+        if case["group"] not in (*GUARDS, "status"):
+            action = case.get("expect")
+            if not isinstance(action, dict) or not all(
+                    isinstance(action.get(k), str) and action[k].strip() for k in ("entity_id", "service")):
+                raise ValueError(f"case {index}: missing or invalid expect")
+    if len(cases) < 100 or {case["group"] for case in cases} != set(groups):
+        raise ValueError("invalid benchmark coverage")
+    return cases
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--strict", action="store_true")
     args = cli.parse_args()
     config = load_jarvis_config(ROOT / "examples/jarvis.example.json")
     data = ROOT / "tests/fixtures/cn_voice_benchmark.json"
-    cases = json.loads(data.read_text(encoding="utf-8"))
-    totals = Counter(c["group"] for c in cases)
     groups = (*FREQUENT, "correction", "status", *GUARDS, "repeat")
-    if (len(cases) < 100 or len({c["id"] for c in cases}) != len(cases)
-            or set(totals) != set(groups)):
-        raise ValueError("invalid coverage or duplicate case IDs")
+    try:
+        cases = load_cases(data, groups)
+    except ValueError as exc:
+        cli.error(f"invalid benchmark fixture: {exc}")
+    totals = Counter(c["group"] for c in cases)
     signature = inspect.signature(JarvisOrchestrator.handle_text)
     supports_ids = {"session_id", "turn_id"} <= signature.parameters.keys()
     passed, writes = Counter(), Counter()
