@@ -20,6 +20,9 @@
 !/homevoice/brains/*.py
 !/examples/
 !/examples/*.json
+!/examples/webhook_push/
+!/examples/webhook_push/README.md
+!/examples/webhook_push/push_example.py
 !/docs/
 !/docs/*.md
 !/tests/
