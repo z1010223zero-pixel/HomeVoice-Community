@@ -57,7 +57,7 @@ def candidate(rows, credential):
             continue
         if not all(c.isprintable() for c in name):
             continue
-        if credential and (credential in name or credential in entity):
+        if "bearer " in name.lower() or (credential and (credential in name or credential in entity)):
             continue
         # A name is not evidence for room membership or a control capability.
         devices[entity] = {"aliases": [name.strip()], "room": "", "capabilities": []}
