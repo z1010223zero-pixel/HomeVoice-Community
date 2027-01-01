@@ -12,10 +12,16 @@ import sys
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+MAX_STATE_BYTES = 16 * 1024 * 1024
+
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+def _reject_nonfinite(value):
+    raise ValueError("invalid JSON number")
 
 
 def states(origin, credential):
@@ -26,7 +32,10 @@ def states(origin, credential):
     request = Request(f"https://{url.netloc}/api/states", method="GET",
                       headers={"Authorization": "Bearer " + credential, "Accept": "application/json"})
     with build_opener(NoRedirect).open(request, timeout=10) as response:
-        data = json.loads(response.read(16 * 1024 * 1024 + 1))
+        raw = response.read(MAX_STATE_BYTES + 1)
+    if len(raw) > MAX_STATE_BYTES:
+        raise ValueError("state list too large")
+    data = json.loads(raw, parse_constant=_reject_nonfinite)
     if not isinstance(data, list):
         raise ValueError("invalid state list")
     return data
