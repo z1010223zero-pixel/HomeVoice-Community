@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from homevoice.brains import create_brain
 from homevoice.brains.base import BrainMode, BrainTurnResult, ToolCall
@@ -236,6 +237,91 @@ class JarvisOrchestratorTests(unittest.TestCase):
         back_local = self.jarvis.handle_text("关闭客厅灯", session_id="s1", turn_id="t5")
         self.assertEqual(back_local["route"], "local_control")
         self.assertEqual(self.jarvis.brain_calls, 2)
+
+    def test_turn_lru_and_expiry(self):
+        now = 0
+        app = JarvisOrchestrator(
+            self.config, self.executor, self.jarvis.brain,
+            max_turn_cache_entries=2, turn_cache_ttl_seconds=10, time_fn=lambda: now,
+        )
+
+        def turn(tid):
+            return app.handle_text("打开客厅灯", session_id="s", turn_id=tid)
+
+        turn("a")
+        turn("b")
+        now = 9
+        self.assertTrue(turn("a")["replayed"])
+        turn("c")
+        self.assertEqual(list(app._turn_cache), [("s", "a"), ("s", "c")])
+        now = 10
+        self.assertFalse(turn("a").get("replayed"))
+        self.assertTrue(turn("c")["replayed"])
+        self.assertEqual(self.executor.write_count, 4)
+
+    def test_in_flight_turn_survives_ttl_and_capacity_pressure(self):
+        now = 0
+        app = JarvisOrchestrator(
+            self.config, self.executor, self.jarvis.brain,
+            max_turn_cache_entries=1, turn_cache_ttl_seconds=1, time_fn=lambda: now,
+        )
+        dispatch = app._handle_text_inner
+
+        def slow_dispatch(text, **kwargs):
+            nonlocal now
+            now = 2
+            with self.assertRaisesRegex(ValueError, "too many turns"):
+                app.handle_text(text, turn_id="other")
+            self.assertEqual(app.handle_text(text, turn_id="busy")["route"], "in_progress")
+            return dispatch(text, **kwargs)
+
+        with patch.object(app, "_handle_text_inner", slow_dispatch):
+            app.handle_text("打开客厅灯", turn_id="busy")
+        self.assertTrue(app.handle_text("打开客厅灯", turn_id="busy")["replayed"])
+        self.assertEqual(self.executor.write_count, 1)
+
+    def test_session_lru_and_idle_expiry(self):
+        now = 0
+        app = JarvisOrchestrator(
+            self.config, self.executor, self.jarvis.brain,
+            max_sessions=2, session_ttl_seconds=10, time_fn=lambda: now,
+        )
+        for sid in ("a", "b", "a"):
+            self.assertEqual(app.handle_text("讲个笑话", session_id=sid)["route"], "brain")
+        now = 1
+        app.handle_text("讲个笑话", session_id="c")
+        self.assertEqual(list(app._session_handed_off), ["a", "c"])
+        self.assertEqual(app.handle_text("打开客厅灯", session_id="b")["route"], "local_control")
+        now = 10
+        self.assertEqual(app.handle_text("打开客厅灯", session_id="a")["route"], "local_control")
+        self.assertEqual(app.handle_text("打开客厅灯", session_id="c")["route"], "brain")
+
+    def test_turn_actor_is_normalized_and_bound(self):
+        request = dict(text="打开客厅灯", session_id="s", turn_id="t")
+        first = self.jarvis.handle_text(**request, actor=" alice ")
+        with self.assertRaises(TurnConflictError):
+            self.jarvis.handle_text(**request, actor="bob")
+        self.assertEqual(self.jarvis.handle_text(**request, actor="alice"), dict(first, replayed=True))
+        self.assertEqual(self.executor.write_count, 1)
+
+    def test_confirmation_limit_is_per_pending_action_and_audited(self):
+        app = JarvisOrchestrator(self.config, self.executor, self.jarvis.brain, max_confirm_attempts=3)
+        params = {"entity_id": "switch.aquarium_heater", "service": "turn_on"}
+        a, b = [app.execute_action(actor="user", action="ha.control", params=params) for _ in range(2)]
+        for _ in range(2):
+            result = app.confirm_action(a["confirm_id"], approve=True, code="wrong")
+            self.assertEqual(result["reason"], "code_mismatch")
+        self.assertEqual(app.confirm_action(b["confirm_id"], approve=True, code="wrong")["reason"], "code_mismatch")
+        self.assertTrue(app.confirm_action(b["confirm_id"], approve=True, code=b["code"])["ok"])
+        locked = app.confirm_action(a["confirm_id"], approve=True, code="wrong")
+        self.assertEqual(locked["reason"], "max_attempts_exceeded")
+        event = app.audit.recent(1)[0]
+        self.assertEqual(event["action"], "confirm.resolve")
+        self.assertEqual(event["reason"], "max_attempts_exceeded")
+        self.assertEqual(event["params"], {"confirm_id": a["confirm_id"]})
+        retry = app.confirm_action(a["confirm_id"], approve=True, code=a["code"])
+        self.assertEqual(retry["reason"], "not_found_or_expired")
+        self.assertEqual(self.executor.write_count, 1)
 
     def test_tier2_inline_demo_confirm_flow(self):
         res = self.jarvis.handle_text("打开鱼缸加热棒")

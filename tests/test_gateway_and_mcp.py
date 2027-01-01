@@ -4,6 +4,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import Mock
 
 from homevoice.brains import create_brain
 from homevoice.executors import MockHomeExecutor
@@ -112,6 +113,27 @@ class GatewayAndMcpTests(unittest.TestCase):
         )
         self.assertEqual(status, 409)
         self.assertEqual(conflict["error"], "turn_id_conflict")
+
+    def test_chat_actor_conflict(self):
+        url = self.base + "/v1/chat"
+        body = {"text": "打开客厅灯", "session_id": "s", "turn_id": "t", "actor": "alice"}
+        status, first = _http_json("POST", url, body)
+        self.assertEqual(status, 200)
+        self.assertEqual(_http_json("POST", url, body), (200, dict(first, replayed=True)))
+        status, conflict = _http_json("POST", url, dict(body, actor="bob"))
+        self.assertEqual(status, 409)
+        self.assertEqual(conflict["error"], "turn_id_conflict")
+        self.assertEqual(self.executor.write_count, 1)
+
+    def test_chat_invalid_text_never_dispatches(self):
+        self.orchestrator.executor = Mock(wraps=self.executor)
+        self.orchestrator.brain = Mock(wraps=self.orchestrator.brain)
+        for body in [{}, *({"text": value} for value in (None, 123, [], {}, True, False, "", "   "))]:
+            with self.subTest(body=body):
+                status, _ = _http_json("POST", self.base + "/v1/chat", body)
+                self.assertEqual(status, 400)
+        self.assertEqual(self.orchestrator.brain.mock_calls, [])
+        self.assertEqual(self.orchestrator.executor.mock_calls, [])
 
     def test_uniform_bearer_auth_across_all_v1_endpoints(self):
         token = "test-gateway-token-123"
