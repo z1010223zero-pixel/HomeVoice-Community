@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -18,6 +19,7 @@ if str(_REPO_ROOT) not in sys.path:
 from homevoice.brains.openai_compat import PROVIDER_PRESETS
 from homevoice.brains.registry import list_supported_brains
 from homevoice.env_loader import load_dotenv_file
+from homevoice.executors import valid_ha_url
 from homevoice.gateway_server import build_tls_context, validate_gateway_security
 from homevoice.security import load_jarvis_config
 
@@ -31,8 +33,11 @@ def _present(env: Mapping[str, str], name: str) -> bool:
 
 
 def _valid_http_url(raw: str) -> bool:
-    parsed = urlparse(raw.strip())
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    try:
+        parsed = urlparse(raw.strip())
+        return parsed.scheme in ("http", "https") and bool(parsed.hostname) and parsed.port != 0
+    except ValueError:
+        return False
 
 
 def _check(name: str, status: str, detail: str) -> dict[str, str]:
@@ -88,11 +93,14 @@ def run_doctor(
             _check(
                 "gateway_security",
                 "ok",
-                f"host={host}, executor={exec_mode}, api_token={'present' if has_api_token else 'absent'}",
+                f"bind policy valid, api_token={'present' if has_api_token else 'absent'}",
             )
         )
-    except ValueError as exc:
-        checks.append(_check("gateway_security", "error", str(exc)))
+    except ValueError:
+        detail = ("disable allow_inline_demo_confirm for homeassistant"
+                  if exec_mode == "homeassistant" and allow_inline_demo
+                  else "HOMEVOICE_API_TOKEN required for non-loopback bind")
+        checks.append(_check("gateway_security", "error", detail))
 
     cert_raw = env.get("HOMEVOICE_TLS_CERT", "").strip()
     key_raw = env.get("HOMEVOICE_TLS_KEY", "").strip()
@@ -113,7 +121,7 @@ def run_doctor(
     brain = (env.get("HOMEVOICE_BRAIN", "").strip() or cfg_brain_provider or "mock").lower()
     supported = {item["provider"] for item in list_supported_brains()}
     if brain not in supported:
-        checks.append(_check("brain", "error", f"unknown provider: {brain}"))
+        checks.append(_check("brain", "error", "unknown brain provider"))
     elif brain == "mock":
         checks.append(_check("brain", "ok", "mock (offline demo, no API key required)"))
     elif brain in PROVIDER_PRESETS:
@@ -159,7 +167,7 @@ def run_doctor(
         missing_ha = [k for k in ("HA_URL", "HA_TOKEN") if not _present(env, k)]
         if missing_ha:
             checks.append(_check("executor", "error", f"homeassistant missing {', '.join(missing_ha)}"))
-        elif not _valid_http_url(env.get("HA_URL", "")):
+        elif not valid_ha_url(env.get("HA_URL", "")):
             checks.append(_check("executor", "error", "HA_URL must use http:// or https:// with a valid host"))
         elif not has_primary_alert:
             checks.append(
@@ -173,7 +181,7 @@ def run_doctor(
             aux = "present" if has_screen_aux else "absent"
             checks.append(_check("executor", "ok", f"homeassistant (HA_URL/HA_TOKEN=present, screen_aux={aux})"))
     else:
-        checks.append(_check("executor", "error", f"unsupported executor: {exec_mode}"))
+        checks.append(_check("executor", "error", "unsupported HOMEVOICE_EXECUTOR"))
 
     if check_privacy_fn is not None:
         code = int(check_privacy_fn())
@@ -183,14 +191,40 @@ def run_doctor(
     return {"ok": ok, "checks": checks}
 
 
+def _load_environment() -> bool:
+    """Flag malformed assignments that the runtime loader silently skips."""
+    path = Path(".env")
+    try:
+        if path.exists():
+            for line in path.read_text("utf-8-sig").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                key, sep, value = line.removeprefix("export ").partition("=")
+                if not sep or not re.fullmatch(r"(?!\d)\w+", key.strip()):
+                    return False
+                value = value.strip()
+                if value.startswith(('"', "'")) and not re.fullmatch(
+                    r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?""", value
+                ):
+                    return False
+        load_dotenv_file(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
-    load_dotenv_file()
+    env_ok = _load_environment()
     parser = argparse.ArgumentParser(description="HomeVoice Gateway readiness doctor (zero secret output)")
     parser.add_argument("--config", type=Path, default=Path(os.getenv("HOMEVOICE_CONFIG", "examples/jarvis.example.json")))
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     args = parser.parse_args(argv)
 
     report = run_doctor(os.environ, args.config)
+    if not env_ok:
+        report["checks"].append(_check("env", "error", "invalid or unreadable .env"))
+        report["ok"] = False
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
