@@ -10,7 +10,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from homevoice.executors import HomeAssistantExecutor
-from tools import doctor, verify_release
+from tools import doctor
+try:
+    from tools import verify_release
+except ModuleNotFoundError:
+    verify_release = None
 
 ORIGIN = "https://example.invalid"
 ENTITY = "light.sample"
@@ -170,13 +174,15 @@ class DiagnosticTests(unittest.TestCase):
                     self.assertEqual(code, int(body is not None))
                     self.assertEqual(json.loads(output.getvalue())["ok"], body is None)
                     self.assertNotIn(SECRET, output.getvalue())
-                    with redirect_stdout(io.StringIO()) as release:
-                        verify_release.main()
-                    self.assertNotIn(SECRET, release.getvalue())
+                    if verify_release is not None:
+                        with redirect_stdout(io.StringIO()) as release:
+                            verify_release.main()
+                        self.assertNotIn(SECRET, release.getvalue())
                 lookup.assert_not_called()
             finally:
                 os.chdir(previous)
 
+    @unittest.skipIf(verify_release is None, "verify_release requires Python 3.11+ tomllib")
     def test_release_missing_document_or_broken_link(self):
         for failure in (FileNotFoundError(AUTH), "版本 1.2.3 [link](" + SECRET + ")"):
             with patch.object(Path, "read_text", side_effect=['[project]\nversion="1.2.3"', failure]), \
@@ -186,6 +192,7 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertIn("README.md", str(caught.exception))
                 self.assertNotIn(SECRET, str(caught.exception))
 
+    @unittest.skipIf(verify_release is None, "verify_release requires Python 3.11+ tomllib")
     def test_release_missing_or_malformed_metadata_and_tag(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(verify_release, "ROOT", Path(tmp)):
             for body in (None, b"[project", b"[project]\nversion=1", b""):
