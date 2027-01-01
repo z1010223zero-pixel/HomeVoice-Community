@@ -11,7 +11,7 @@ from http.client import HTTPException
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
-from .security import DeviceSpec
+from .security import DeviceSpec, _ENTITY_RE
 
 
 class DeviceExecutor(Protocol):
@@ -196,6 +196,20 @@ class MockHomeExecutor:
 MAX_HA_RESPONSE_BYTES = 1_048_576
 
 
+def valid_ha_url(raw: str) -> bool:
+    base = raw.strip()
+    try:
+        parsed = urlparse(base)
+        return (
+            parsed.scheme in ("http", "https") and bool(parsed.hostname)
+            and parsed.port != 0 and parsed.username is None
+            and "?" not in base and "#" not in base
+            and not any(ch.isspace() for ch in base)
+        )
+    except ValueError:
+        return False
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -214,8 +228,7 @@ class HomeAssistantExecutor:
     ) -> None:
         if not base_url or not token:
             raise ValueError("HA_URL and HA_TOKEN are required for HomeAssistantExecutor")
-        parsed = urlparse(base_url.strip())
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if not valid_ha_url(base_url):
             raise ValueError("HA_URL must be an http:// or https:// URL with a valid host")
         self.base_url = base_url.strip().rstrip("/")
         self._token = token
@@ -229,20 +242,25 @@ class HomeAssistantExecutor:
             "Content-Type": "application/json",
         }
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
             with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout or self.timeout_sec) as resp:
                 raw_bytes = resp.read(MAX_HA_RESPONSE_BYTES + 1)
                 if len(raw_bytes) > MAX_HA_RESPONSE_BYTES:
                     raise RuntimeError("Home Assistant response too large")
                 raw = raw_bytes.decode("utf-8")
-                return json.loads(raw) if raw.strip() else {}
+                result = json.loads(raw) if raw.strip() else {}
+                if isinstance(result, dict):
+                    state = result.get("state")
+                    if isinstance(state, str) and (self._token in state or "bearer " in state.lower()):
+                        raise RuntimeError("Invalid HA state")
+                return result
         except urllib.error.HTTPError as exc:
             with exc:
                 code = exc.code
-            raise RuntimeError(f"Home Assistant HTTP {code} on {path}") from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Home Assistant unreachable: {exc.reason}") from None
+            raise RuntimeError(f"Home Assistant HTTP {code}") from None
+        except _IO_ERRORS:
+            raise RuntimeError("Home Assistant request failed") from None
 
     def list_devices(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -259,6 +277,8 @@ class HomeAssistantExecutor:
         return items
 
     def get_state(self, entity_id: str) -> dict[str, Any] | None:
+        if not isinstance(entity_id, str) or not _ENTITY_RE.fullmatch(entity_id):
+            return None
         try:
             data = self._request("GET", f"/api/states/{entity_id}")
         except RuntimeError:
@@ -272,6 +292,8 @@ class HomeAssistantExecutor:
         }
 
     def execute(self, entity_id: str, service: str, params: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(entity_id, str) or not _ENTITY_RE.fullmatch(entity_id):
+            return _result("", service, False, "unverifiable", error="invalid_entity_id")
         domain = entity_id.split(".", 1)[0]
         if not _valid(service, params):
             return _result(entity_id, service, False, "unverifiable", error="invalid_command")
@@ -287,6 +309,8 @@ class HomeAssistantExecutor:
             return _result(entity_id, service, False, "unverifiable", error="未确认送达，请核查设备")
         if service == "send_command":
             return _result(entity_id, service, True, "unverifiable", error="红外指令已送达，无法回读")
+        if domain in {"scene", "script"}:
+            return _result(entity_id, service, True, "unverifiable", error="已送达，无法确认执行效果")
         try:
             snapshot = self._request("GET", f"/api/states/{entity_id}", timeout=0.5)
         except _IO_ERRORS:

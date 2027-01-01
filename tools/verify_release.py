@@ -8,8 +8,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf8"))["project"]["version"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    try:
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf8"))["project"]["version"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit("missing or invalid pyproject.toml metadata") from None
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise SystemExit("expected a three-part version")
     if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get("GITHUB_REF_NAME") != "v" + version:
         raise SystemExit("tag and package version differ")
@@ -22,14 +25,17 @@ def main():
     }
     for name, marker in markers.items():
         path = ROOT / name
-        text = path.read_text("utf8")
+        try:
+            text = path.read_text("utf8")
+        except (OSError, UnicodeError):
+            raise SystemExit(f"missing or unreadable release file: {name}") from None
         if marker not in text:
             raise SystemExit(f"version mismatch in {name}")
         if path.suffix == ".md":
             for url in re.findall(r"\]\(([^)]+)\)", text):
                 target = url.partition("#")[0]
                 if target and "://" not in target and not (path.parent / target).is_file():
-                    raise SystemExit(f"broken link in {name}: {target}")
+                    raise SystemExit(f"broken local link in {name}")
     print(f"v{version}: metadata and release links OK")
 
 
