@@ -6,7 +6,19 @@ import android.media.audiofx.AcousticEchoCanceler
 import java.util.concurrent.ArrayBlockingQueue
 import kotlin.concurrent.thread
 
-class Audio(private val rate: Int, private val fail: () -> Unit) {
+private const val MAX_PCM_BYTES = 262144
+
+internal fun pcmRate(requested: Int) = requested.coerceIn(16000, 24000)
+
+// At least five 20 ms mono PCM16 frames, at most the playback chunk limit.
+internal fun pcmBuffer(rate: Int, minimum: Int): Int {
+    require(minimum > 0)
+    return (minimum.coerceIn(pcmRate(rate) / 5, MAX_PCM_BYTES) + 1) and -2
+}
+
+class Audio(rate: Int, private val fail: () -> Unit) {
+    private val rate = pcmRate(rate)
+    internal val queued get() = out.size
     private val out = ArrayBlockingQueue<Pair<Long, ByteArray>>(256)
     private val lock = Any()
     @Volatile private var active = true
@@ -24,7 +36,7 @@ class Audio(private val rate: Int, private val fail: () -> Unit) {
                     .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build())
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(channel)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(maxOf(size, rate / 5)).build()
+                    .setBufferSizeInBytes(pcmBuffer(rate, size)).build()
                 synchronized(lock) { player = track; track.play() }
                 while (active) {
                     val (generation, bytes) = out.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
@@ -48,7 +60,7 @@ class Audio(private val rate: Int, private val fail: () -> Unit) {
     }
 
     fun play(bytes: ByteArray): Boolean {
-        if (!active || bytes.isEmpty() || bytes.size > 262144 || bytes.size % 2 != 0) return false
+        if (!active || bytes.isEmpty() || bytes.size > MAX_PCM_BYTES || bytes.size % 2 != 0) return false
         val item = epoch to bytes
         if (out.offer(item)) return true
         out.poll()
@@ -68,7 +80,7 @@ class Audio(private val rate: Int, private val fail: () -> Unit) {
         thread(name = "gadget-input") {
             while (active) {
                 if (!needed()) { Thread.sleep(100); continue }
-                captureUntilIdle(sampleRate, needed, frame)
+                captureUntilIdle(pcmRate(sampleRate), needed, frame)
             }
         }
     }
@@ -83,7 +95,7 @@ class Audio(private val rate: Int, private val fail: () -> Unit) {
                 AudioFormat.ENCODING_PCM_16BIT)
             require(min > 0)
             record = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, sampleRate,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, bytes.size * 5))
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, pcmBuffer(sampleRate, min))
             effect = runCatching { AcousticEchoCanceler.create(record.audioSessionId)?.apply {
                 enabled = true
             } }.getOrNull()

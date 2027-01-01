@@ -155,6 +155,8 @@ class Kiosk : Activity() {
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.show()
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val left = Station.reconnect.retryAt - SystemClock.elapsedRealtime()
+            if (left > 0) return@setOnClickListener toast("请在 ${(left + 999) / 1000} 秒后重试")
             val id = prefs.getString("id", null) ?: UUID.randomUUID().toString().also {
                 prefs.edit().putString("id", it).apply()
             }

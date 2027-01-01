@@ -47,6 +47,33 @@ internal fun Link.liveJson(bytes: ByteString): String? =
 internal fun Link.isHubDownlink(bytes: ByteString) =
     this == Link.HUB && bytes.size == 641 && bytes[0].toInt() == 2
 
+internal class ReconnectBackoff {
+    private var delay = 1000L
+    var retryAt = 0L
+        private set
+
+    fun failed(now: Long) {
+        retryAt = now + delay
+        delay = minOf(delay * 2, 30000L)
+    }
+
+    fun reset() {
+        delay = 1000L
+        retryAt = 0L
+    }
+}
+
+internal fun Wire.interrupt(audio: Audio): JSONObject {
+    audio.flush()
+    return bargeIn()
+}
+
+internal fun Wire.disconnect(audio: Audio) {
+    audio.close()
+    turn = ""
+    state = Face.IDLE
+}
+
 class Session(private val cfg: Connection, private val status: (Face) -> Unit,
               private val display: (Card?) -> Unit, private val ended: () -> Unit) : WebSocketListener() {
     private val main = Handler(Looper.getMainLooper())
@@ -181,8 +208,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
     fun interrupt() {
         if (!ready || closed) return
         muted = true
-        audio.flush()
-        if (hub) send(wire.bargeIn())
+        if (hub) send(wire.interrupt(audio)) else audio.flush()
         if (cfg.link == Link.OPENAI && current == Face.SPEAKING) send(obj("type" to "response.cancel"))
         if (cfg.link == Link.GEMINI && current == Face.SPEAKING) send(
             obj("clientContent" to obj("turns" to org.json.JSONArray(), "turnComplete" to true))
@@ -224,7 +250,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
 
     private fun hubMessage(m: JSONObject) {
         if (!ready) {
-            require(m.getString("type") == "welcome" && m.getString("accepted_codec") == "pcm_s16le")
+            require(m.getString("type") == "welcome")
             wire.dnd = m.opt("dnd_active") != false
             m.optJSONArray("urgent_sources")?.let { list ->
                 wire.urgent = (0 until list.length()).map { list.getString(it) }.toSet()
@@ -239,15 +265,14 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
                 if (current == Face.IDLE) sending = false
                 if (current == Face.SPEAKING && !pushSilenced) muted = false
             }
-            "tts_stop" -> if (m.optString("turn_id", wire.turn) == wire.turn &&
-                m.optString("session_id", wire.session) == wire.session) {
+            "tts_stop" -> {
                 audio.flush()
                 muted = true
                 face(Face.LISTENING)
             }
             "ui_card" -> {
                 val now = elapsedRealtime()
-                val kind = m.optString("kind").lowercase(java.util.Locale.ROOT)
+                val kind = m.getString("kind")
                 if (kind == "confirm_tier2") {
                     val card = Card(m, now)
                     activeConfirmUntil = card.expires
@@ -276,10 +301,13 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) = dispatch {
+        if (hub) {
+            wire.receive(text)?.let { hubMessage(it) }
+            return@dispatch
+        }
         val m = JSONObject(text)
         require(!m.has("error"))
-        if (hub) hubMessage(m)
-        else if (cfg.link == Link.OPENAI) {
+        if (cfg.link == Link.OPENAI) {
             when (m.getString("type")) {
                 "session.updated" -> connected()
                 "input_audio_buffer.speech_started" -> {
@@ -314,7 +342,11 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
         sending = false
         main.removeCallbacksAndMessages(null)
         if (::ws.isInitialized) ws.cancel()
-        audio.close()
+        ready = false
+        detector = null
+        activeConfirmUntil = 0L
+        wire.disconnect(audio)
+        display(null)
         client.dispatcher.executorService.shutdown()
     }
 }
