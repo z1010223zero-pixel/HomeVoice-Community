@@ -1,9 +1,11 @@
+import asyncio
 import io
 import json
 import sys
 import traceback
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.error import HTTPError
 
 import bridge
 
@@ -30,6 +32,67 @@ class BridgeResilience(unittest.IsolatedAsyncioTestCase):
 
     def ask(self):
         return bridge.ask(ORIGIN, MARKER, "question", "session", "turn")
+
+    def test_rate_limit_closes_error_body_and_malformed_replies_release_stream(self):
+        body = io.BytesIO(b"<html>slow down</html>")
+        self.request.side_effect = HTTPError(ORIGIN, 429, "slow down", {}, body)
+        with self.assertRaises(HTTPError) as caught:
+            self.ask()
+        self.assertEqual(caught.exception.code, 429)
+        self.assertTrue(body.closed)
+        self.request.side_effect = None
+        for raw in (b"<html>offline</html>", b'{"ok":true,"reply":"unfinished'):
+            response = self.request.return_value = io.BytesIO(raw)
+            with self.assertRaises(json.JSONDecodeError) as caught:
+                self.ask()
+            self.assertEqual(caught.exception.doc, "")
+            self.assertTrue(response.closed)
+        self.request.return_value = io.BytesIO(b'{"ok":true,"reply":"ready"}')
+        self.assertEqual(self.ask(), "ready")
+
+    async def test_overnight_history_evicts_oldest_and_rejects_replay(self):
+        # Advance a synthetic clock across eight hours, including repeated pages.
+        now = 100
+        self.poller.clock = lambda: now
+        for n in range(1, 961):
+            now += 30
+            item = query(n * 30000)
+            self.speaker.get_latest_ask.return_value = [item, item]
+            self.assertTrue(await self.poller.poll())
+            self.assertEqual(len(self.poller.seen), min(n, 256))
+            if n == 1:
+                first = self.poller.seen[0]
+            if n % 64 == 0:
+                await asyncio.sleep(0)
+        self.assertNotIn(first, self.poller.seen)
+        self.speaker.get_latest_ask.return_value = [dict(item, timestamp_ms=now * 1000 + 1)]
+        self.assertFalse(await self.poller.poll())
+        self.assertEqual(self.gateway.await_count, 960)
+
+    async def test_cancel_during_provider_poll_drains_pending_request(self):
+        entered, closed = asyncio.Event(), asyncio.Event()
+
+        async def pending(device):
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                closed.set()
+
+        self.speaker.get_latest_ask.side_effect = pending
+        sdk = Mock()
+        sdk.MiNAService.return_value = self.speaker
+        settings = dict(MI_USER="", MI_PASS="", MI_DEVICE_ID="demo", PREFIX="ask ")
+        with patch.dict(sys.modules, miservice=sdk):
+            task = asyncio.create_task(bridge._run(settings, ()))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertTrue(closed.is_set())
+        self.speaker.text_to_speech.assert_not_called()
 
     async def test_invalid_wire_replies_are_not_spoken_or_replayed(self):
         async def gateway(*args):

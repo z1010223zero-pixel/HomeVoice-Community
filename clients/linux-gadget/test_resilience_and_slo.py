@@ -94,7 +94,8 @@ class Resilience(unittest.IsolatedAsyncioTestCase):
                 raise asyncio.CancelledError
 
         with patch.dict(sys.modules, modules), patch.dict(os.environ, GADGET_TOKEN="demo"), \
-                patch.object(asyncio.get_running_loop(), "connect_read_pipe", new_callable=AsyncMock), \
+                patch.object(asyncio.get_running_loop(), "connect_read_pipe",
+                             new=AsyncMock(return_value=(MagicMock(), None))), \
                 patch.object(gadget, "Gadget", return_value=client), \
                 patch.object(gadget, "session", disconnect), patch.object(asyncio, "sleep", pause):
             with self.assertRaises(asyncio.CancelledError):

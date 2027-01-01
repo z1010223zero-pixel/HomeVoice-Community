@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
@@ -78,6 +79,9 @@ def ask(origin, credential, text, session, turn):
             return None
         data = json.loads(body.decode("utf-8"))
     except Exception as exc:
+        if isinstance(exc, HTTPError):
+            # open() raised before the response context manager was entered.
+            exc.close()
         # Raise after leaving the handler to avoid retaining a sensitive __context__.
         error = _safe_error(exc, (credential,))
     else:

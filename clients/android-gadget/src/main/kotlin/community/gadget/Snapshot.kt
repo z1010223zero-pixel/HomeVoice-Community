@@ -31,9 +31,14 @@ internal fun snapshotForDelivery(buffer: ByteBuffer): ByteArray? {
             out.write(jpeg, pos - 2, 2)
             return out.toByteArray()
         }
-        if (marker !in 0xc0..0xfe || marker in 0xd0..0xd8 || pos + 2 > jpeg.size) return null
+        // Reserved extensions have no known image payload to preserve.
+        if (marker !in 0xc0..0xfe || marker in 0xd0..0xd8 || marker == 0xc8 ||
+            marker in 0xf0..0xfd || pos + 2 > jpeg.size) return null
         val length = (byte(pos) shl 8) or byte(pos + 1)
         if (length < 2 || pos + length > jpeg.size) return null
+        // A corrupt SOS length must not swallow the following metadata marker.
+        if (marker == 0xda && (length < 8 || byte(pos + 2) !in 1..4 ||
+                length != 6 + 2 * byte(pos + 2))) return null
         if (marker !in 0xe0..0xef && marker != 0xfe) out.write(jpeg, pos - 2, length + 2)
         pos += length
         if (marker == 0xda) {
