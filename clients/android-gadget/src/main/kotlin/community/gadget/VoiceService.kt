@@ -7,6 +7,7 @@ import android.os.SystemClock.elapsedRealtime
 import java.io.File
 
 object Station {
+    internal val reconnect = ReconnectBackoff()
     var pending: Connection? = null
     var active: Session? = null
     var card: Card? = null
@@ -85,8 +86,11 @@ class VoiceService : Service() {
         Station.card = null
         Station.starts++
         Station.note = "连接中"
-        Station.active = Session(cfg, { Station.face = it; Station.note = "已连接" },
-            { Station.card = it }, { failed() })
+        Station.active = Session(cfg, {
+            Station.reconnect.reset()
+            Station.face = it
+            Station.note = "已连接"
+        }, { Station.card = it }, { failed() })
         try {
             Station.active?.start()
             timer.removeCallbacksAndMessages(null)
@@ -104,6 +108,9 @@ class VoiceService : Service() {
     }
 
     private fun failed() {
+        Station.active?.close()
+        Station.active = null
+        Station.reconnect.failed(elapsedRealtime())
         Station.failures++
         Station.note = "连接或音频异常 · 请检查配置并重连"
         stopSelf()
