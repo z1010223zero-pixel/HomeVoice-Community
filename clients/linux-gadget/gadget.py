@@ -192,8 +192,6 @@ async def live(args):
                                ping_interval=None, max_size=65536) as ws:
                 connected_at = g.clock()
                 await session(ws, g, args, commands)
-        except EOFError:
-            return
         except (WebSocketException, OSError, ValueError, asyncio.IncompleteReadError):
             # A welcome alone doesn't prove stability. Require one heartbeat interval.
             if g.ready and connected_at is not None and g.clock() - connected_at >= 20:
@@ -201,6 +199,9 @@ async def live(args):
             g.reset()
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
+        except EOFError:
+            # Command EOF ends the client. IncompleteReadError above is an EOFError too.
+            return
 
 
 if __name__ == "__main__":

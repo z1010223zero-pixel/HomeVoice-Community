@@ -52,7 +52,8 @@ class TransportFailures(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.client.ready)
 
     async def test_bad_frame_or_close_discards_session_before_retry(self):
-        for frame in ('{"type":', '[]', '{}', '{"type":null}', '{"type":" "}', SocketError("closed")):
+        for frame in ('{"type":', '[]', '{}', '{"type":null}', '{"type":" "}',
+                      gadget.encode("avatar_state"), SocketError("closed")):
             with self.subTest(frame=frame):
                 connection = MagicMock()
                 ws = connection.__aenter__.return_value
@@ -77,6 +78,18 @@ class TransportFailures(unittest.IsolatedAsyncioTestCase):
                     self.client.wake()
                 ws.send.assert_awaited_once_with(gadget.hello("desk", "study"))
                 self.audio.assert_not_called()
+
+    async def test_short_audio_read_reconnects_but_command_eof_stops(self):
+        first, second = MagicMock(), MagicMock()
+        self.connect.side_effect = [first, second]
+        with patch.object(gadget, "session", side_effect=[
+                asyncio.IncompleteReadError(b"x", 640), EOFError()]) as session, \
+                patch.object(asyncio, "sleep") as sleep:
+            await gadget.live(self.args)
+        self.assertEqual(session.await_count, 2)
+        sleep.assert_awaited_once_with(1)
+        first.__aexit__.assert_awaited_once()
+        second.__aexit__.assert_awaited_once()
 
     async def test_eof_closes_socket_and_drains_session_jobs(self):
         connection = self.connect.return_value = MagicMock()
