@@ -1,17 +1,21 @@
+import http.client
 import json
+import struct
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from homevoice.brains import create_brain
 from homevoice.executors import MockHomeExecutor
 from homevoice.gadget_hub import GadgetHub, connect_websocket
-from homevoice.gadget_hub.ws_transport import OPCODE_BINARY, OPCODE_TEXT, WebSocketError
+from homevoice.gadget_hub.ws_transport import OPCODE_BINARY, OPCODE_CLOSE, OPCODE_TEXT, WebSocketError
 from homevoice.gateway_server import create_server
-from homevoice.jarvis import JarvisOrchestrator
+from homevoice.jarvis import JarvisOrchestrator, TurnConflictError
 from homevoice.security import JarvisConfig, PolicyConfig, load_jarvis_config
 
 
@@ -91,6 +95,138 @@ class M4MultiRoomAndOpenXiaoAITests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=3)
 
+    def test_concurrent_room_pushes_isolate_dnd(self):
+        sockets = {}
+        for room in ("study", "living"):
+            ws = connect_websocket("127.0.0.1", self.port, "/v1/gadget/ws", headers=self.headers)
+            self.addCleanup(ws.close)
+            sockets[room] = ws
+            ws.send_text(json.dumps(_hello(f"{room}-1", room)))
+            self.assertEqual(json.loads(ws.recv_frame()[1])["type"], "welcome")
+
+        # Toggle DND after both routes have selected their devices but before either sends.
+        routed = threading.Barrier(3, timeout=5)
+        resume = threading.Event()
+        deliver = self.hub.push_to_device
+
+        def paused_delivery(device_id, body):
+            routed.wait()
+            if not resume.wait(5):
+                raise TimeoutError("DND update did not complete")
+            return deliver(device_id, body)
+
+        def push(room):
+            return self.hub.push_routed({"source_agent": "wf", "room": room,
+                                         "respect_dnd": True, "speak_text": room})
+
+        with patch.object(self.hub, "push_to_device", paused_delivery), ThreadPoolExecutor(max_workers=2) as pool:
+            results = pool.map(push, sockets)
+            try:
+                routed.wait()
+                self.assertTrue(self.hub.set_dnd("study-1", True)["ok"])
+            finally:
+                resume.set()
+            quiet, audible = results
+        self.assertEqual((quiet["device_id"], quiet["spoken"], quiet["suppressed_by_dnd"]),
+                         ("study-1", False, True))
+        self.assertEqual((audible["device_id"], audible["spoken"], audible["suppressed_by_dnd"]),
+                         ("living-1", True, False))
+        self.assertEqual({d["device_id"]: d["dnd_active"] for d in self.hub.list_devices()},
+                         {"study-1": True, "living-1": False})
+        # A subsequent frame on each ordered stream detects stray pushes without a negative timeout.
+        self.assertTrue(self.hub.set_dnd("study-1", False)["ok"])
+        for room, ws in sockets.items():
+            marker = self.hub.push_routed({"source_agent": "wf", "room": room, "speak_text": "marker"})
+            if room == "living":
+                self.assertEqual(json.loads(ws.recv_frame()[1])["speak_text"], "living")
+            self.assertEqual(json.loads(ws.recv_frame()[1])["push_id"], marker["push_id"])
+
+    def test_concurrent_turn_reservation_replay_and_actor_conflict(self):
+        body = dict(text="客厅灯亮度调到50%", session_id="shared", turn_id="one", actor="desk")
+        entered, release = threading.Event(), threading.Event()
+        chat = self.orchestrator.brain.chat
+
+        def paused_chat(*args, **kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("turn was never released")
+            return chat(*args, **kwargs)
+
+        def request(actor):
+            return _http_json("POST", self.base + "/v1/chat", dict(body, actor=actor), self.headers)
+
+        with patch.object(self.orchestrator.brain, "chat", side_effect=paused_chat) as brain:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                owner = pool.submit(request, "desk")
+                try:
+                    self.assertTrue(entered.wait(3))
+                    status, retry = request("desk")
+                    self.assertEqual((status, retry["route"], retry["replayed"]), (200, "in_progress", True))
+                    with self.assertRaises(TurnConflictError):
+                        self.orchestrator.handle_text(**dict(body, actor="hall"))
+                    status, conflict = request("hall")
+                    self.assertEqual((status, conflict["error"]), (409, "turn_id_conflict"))
+                    self.assertEqual(self.executor.write_count, 0)
+                finally:
+                    release.set()
+                status, first = owner.result(timeout=5)
+            self.assertEqual((status, first["ok"], first["route"]), (200, True, "brain"))
+            self.assertEqual(request("desk"), (200, dict(first, replayed=True)))
+            self.assertEqual((self.executor.write_count, self.orchestrator.brain_calls, brain.call_count),
+                             (1, 1, 1))
+
+    def test_adapter_upgrade_rejects_before_body_read(self):
+        for adapter in ("open-xiaoai", "xiaozhi"):
+            with self.subTest(adapter=adapter):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+                try:
+                    # Deliberately withhold the advertised body and keep the write side open.
+                    conn.request("GET", f"/v1/{adapter}/ws", headers={
+                        "Connection": "Upgrade", "Upgrade": "websocket", "Content-Length": "100",
+                        "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                    })
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 401)
+                        self.assertEqual(json.load(response)["error"], "unauthorized")
+                finally:
+                    conn.close()
+
+    def test_adapter_bad_json_and_clean_close(self):
+        for adapter in ("open-xiaoai", "xiaozhi"):
+            with self.subTest(adapter=adapter):
+                path = f"/v1/{adapter}/ws"
+                headers = {**self.headers, "Device-Id": "edge-1"}
+                ws = connect_websocket("127.0.0.1", self.port, path, headers=headers)
+                self.addCleanup(ws.close)
+                ws.send_text("{")
+                self.assertEqual(json.loads(ws.recv_frame()[1])["error"], "invalid_hello")
+                self.assertIsNone(ws.recv_frame())
+                self.assertFalse(self.hub._pre_hello_conns)
+
+                removed = threading.Event()
+                unregister = self.hub.unregister_external_gadget
+
+                def on_unregister(gadget):
+                    unregister(gadget)
+                    removed.set()
+
+                with patch.object(self.hub, "unregister_external_gadget", side_effect=on_unregister):
+                    ws = connect_websocket("127.0.0.1", self.port, path, headers=headers)
+                    self.addCleanup(ws.close)
+                    ws.send_text(json.dumps({"type": "hello", "transport": "websocket"}))
+                    self.assertEqual(json.loads(ws.recv_frame()[1])["type"], "hello")
+                    self.assertEqual(len(self.hub.list_devices()), 1)
+                    ws.send_text('{"type":')
+                    self.assertEqual(json.loads(ws.recv_frame()[1])["error"], "invalid_json")
+                    # Keep the read side open to distinguish a close reply from EOF.
+                    ws._send_raw(OPCODE_CLOSE, struct.pack(">H", 1000))
+                    self.assertIsNone(ws.recv_frame())
+                    self.assertTrue(ws.closed)
+                    self.assertTrue(removed.wait(3))
+                self.assertEqual(self.hub.list_devices(), [])
+                self.assertFalse(self.hub._pre_hello_conns)
+                self.assertEqual((self.executor.write_count, self.orchestrator.brain_calls), (0, 0))
+
     def test_multiroom_push_routing_and_broadcast_dnd(self):
         # Auth enforced
         self.assertEqual(_http_json("POST", f"{self.base}/v1/push", {"source_agent": "a", "speak_text": "hi"})[0], 401)
@@ -117,12 +253,13 @@ class M4MultiRoomAndOpenXiaoAITests(unittest.TestCase):
                 ws.recv_frame()  # welcome
                 _wait_online(self.hub, did)
 
-            # Bump activity on lr-new, then study-1.
-            ws_lr_new.send_text(json.dumps({"type": "wake_detected", "session_id": "s", "turn_id": "t"}))
-            ws_lr_new.recv_frame()  # avatar_state
-            time.sleep(0.02)
-            ws_study.send_text(json.dumps({"type": "wake_detected", "session_id": "s2", "turn_id": "t2"}))
-            ws_study.recv_frame()  # avatar_state
+            # A coarse monotonic clock can tie both wakes with registration on Windows.
+            registered = max(d["last_active_at"] for d in self.hub.list_devices())
+            with patch("homevoice.gadget_hub.hub.time") as clock:
+                for tick, ws in enumerate((ws_lr_new, ws_study), start=1):
+                    clock.monotonic.return_value = registered + tick
+                    ws.send_text(json.dumps({"type": "wake_detected", "session_id": f"s{tick}", "turn_id": "t"}))
+                    self.assertEqual(json.loads(ws.recv_frame()[1])["state"], "listening")
 
             # strategy=room picks lr-new (most recently active in living room).
             st, r_room = _http_json(
