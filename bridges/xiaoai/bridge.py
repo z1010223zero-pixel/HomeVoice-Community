@@ -53,12 +53,41 @@ def _has_tier2_or_code(data):
     return False
 
 
+def _safe_error(exc, credentials):
+    # Decoder exceptions retain the original response even when str(exc) is safe.
+    if isinstance(exc, json.JSONDecodeError):
+        return json.JSONDecodeError("Invalid gateway response", "", 0)
+    if isinstance(exc, UnicodeDecodeError):
+        return UnicodeDecodeError("utf-8", b"", 0, 1, "Invalid gateway response")
+    details = (str(exc), repr(exc), *getattr(exc, "__notes__", ()))
+    if (exc.__cause__ is None and exc.__context__ is None
+            and not any(value and value in detail for value in credentials for detail in details)):
+        raise
+    error = TimeoutError if isinstance(exc, TimeoutError) else RuntimeError
+    return error("Bridge request failed")
+
+
 def ask(origin, credential, text, session, turn):
     payload = json.dumps({"session_id": session, "turn_id": turn, "text": text}).encode()
     req = Request(origin.rstrip("/") + "/v1/chat", data=payload, method="POST", headers={
         "Authorization": "Bearer " + credential, "Content-Type": "application/json"})
-    with build_opener(NoRedirect).open(req, timeout=12) as response:
-        data = json.loads(response.read(65536))
+    try:
+        with build_opener(NoRedirect).open(req, timeout=12) as response:
+            body = response.read(65537)
+        if len(body) > 65536:
+            return None
+        data = json.loads(body.decode("utf-8"))
+    except Exception as exc:
+        # Raise after leaving the handler to avoid retaining a sensitive __context__.
+        error = _safe_error(exc, (credential,))
+    else:
+        return _reply(data, credential)
+    raise error
+
+
+def _reply(data, credential):
+    if not isinstance(data, dict):
+        return None
     reply = data.get("reply")
     if (data.get("ok") is not True or not isinstance(reply, str) or not reply.strip()
             or _has_tier2_or_code(data) or credential in reply):
@@ -80,6 +109,8 @@ class Bridge:
         now = int(self.clock() * 1000)
         selected = []
         for item in items:
+            if not isinstance(item, dict):
+                continue
             stamp = item.get("timestamp_ms")
             key = item.get("request_id")
             if (type(stamp) is not int or not isinstance(key, str) or not key or
@@ -89,7 +120,12 @@ class Bridge:
             if turn in self.seen:
                 continue
             self.seen.append(turn)
-            for answer in item.get("response", {}).get("answer", []):
+            response = item.get("response")
+            if not isinstance(response, dict) or not isinstance(response.get("answer"), list):
+                continue
+            for answer in response["answer"]:
+                if not isinstance(answer, dict):
+                    continue
                 text = answer.get("question")
                 if isinstance(text, str) and text.startswith(self.prefix):
                     question = text[len(self.prefix):].strip()
@@ -107,15 +143,27 @@ class Bridge:
 
 
 async def run():
-    from miservice import MiAccount, MiNAService
     values = config(Path(__file__).with_name(".env"))
+    credentials = tuple(values.get(k) for k in ("MI_USER", "MI_PASS", "MI_DEVICE_ID", "GADGET_TOKEN"))
+    try:
+        return await _run(values, credentials)
+    except Exception as exc:
+        error = _safe_error(exc, credentials)
+    raise error
+
+
+async def _run(values, credentials):
+    from miservice import MiAccount, MiNAService
     account = MiAccount(None, values["MI_USER"], values["MI_PASS"],
                         token_store=None, otp_callback=None)
     speaker = MiNAService(account)
 
     async def gateway(text, session, turn):
-        return await asyncio.to_thread(ask, values["GATEWAY_URL"], values["GADGET_TOKEN"],
-                                       text, session, turn)
+        reply = await asyncio.to_thread(ask, values["GATEWAY_URL"], values["GADGET_TOKEN"],
+                                        text, session, turn)
+        if reply and not any(value and value in reply for value in credentials):
+            return reply
+        return None
 
     bridge = Bridge(speaker, values["MI_DEVICE_ID"], values["PREFIX"], gateway)
     failures = 0
