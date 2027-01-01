@@ -186,14 +186,17 @@ async def live(args):
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(commands), sys.stdin)
     g, delay = Gadget(), 1
     while True:
+        connected_at = None
         try:
             async with connect(args.url, additional_headers={"Authorization": "Bearer " + token},
                                ping_interval=None, max_size=65536) as ws:
+                connected_at = g.clock()
                 await session(ws, g, args, commands)
         except EOFError:
             return
         except (WebSocketException, OSError, ValueError, asyncio.IncompleteReadError):
-            if g.ready:
+            # A welcome alone doesn't prove stability. Require one heartbeat interval.
+            if g.ready and connected_at is not None and g.clock() - connected_at >= 20:
                 delay = 1
             g.reset()
             await asyncio.sleep(delay)

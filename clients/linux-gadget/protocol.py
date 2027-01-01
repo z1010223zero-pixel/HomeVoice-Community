@@ -121,7 +121,8 @@ class Gadget:
             if event["state"] not in ("idle", "listening", "thinking", "speaking", "alert"):
                 raise ValueError("unknown state")
             self.state = event["state"]
-            if self.state == "speaking" and self.turn and not self._push_silenced:
+            if (self.state == "speaking" and self.turn and not self._push_silenced
+                    and "stop" not in self.started):
                 self.muted = False
         elif kind == "ui_card":
             self.show(event)
