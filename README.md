@@ -58,7 +58,24 @@ docker compose down
 
 ## 开发与文档
 
-[贡献流程](CONTRIBUTING.md) · [架构](docs/ARCHITECTURE.md) · [产品规格](docs/PRODUCT_SPEC.md) · [路线图](docs/BACKLOG_AND_ROADMAP.md) · [第三方权利](docs/RIGHTS.md)
+- **外部工作流推送示例**：[examples/webhook_push/](examples/webhook_push/README.md)（Coze / Dify / n8n / cron 调用 `POST /v1/devices/<id>/push` 最小客户端）
+- **设计提案**：[push_id 网关侧幂等 RFC](docs/PUSH_IDEMPOTENCY_RFC.md)（未合入核心网关前的调用侧去重说明）
+- **核心文档**：[贡献流程](CONTRIBUTING.md) · [架构](docs/ARCHITECTURE.md) · [产品规格](docs/PRODUCT_SPEC.md) · [兼容性矩阵](docs/DEVICE_COMPATIBILITY_MATRIX.md) · [故障排查](docs/TROUBLESHOOTING.md) · [路线图](docs/BACKLOG_AND_ROADMAP.md) · [第三方权利](docs/RIGHTS.md)
+
+## 架构与验证摘要
+
+```text
+[Android Kiosk / Linux Gadget / XiaoAI Bridge]
+        │  WSS / Standalone Realtime API
+        ▼
+[HomeVoice Gateway (Bearer Auth · Tier-2 Confirm · DND/Push)]
+        │  Official HTTPS /api/states + readback verify
+        ▼
+[Home Assistant (or offline mock executor)]
+```
+
+- **离线路由基准**：`134/134` 中文用例通过（高频口令 `66/66`、否定误执行 `0`、疑问写入 `0`、同 ID 重投重复执行 `0`）。
+- **隐私红线**：`tools/check_privacy.py` 强制 `0 findings`；Android `Snapshot.kt` 自动剥离 JPEG EXIF/注释元数据并限制 `180,000` 字节上限。
 
 ## English
 
