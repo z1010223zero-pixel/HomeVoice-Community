@@ -9,6 +9,7 @@ import java.io.File
 internal class VoiceState {
     val reconnect = ReconnectBackoff()
     var card: Card? = null
+        set(value) { field = if (running) value else null }
     var face = Face.IDLE
         private set
     var note = "请选择模式并连接"
@@ -119,14 +120,18 @@ class VoiceService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val cfg = Station.pending
         Station.pending = null
-        if (cfg == null || intent?.action == "stop") {
+        if (intent?.action == "stop") {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForeground(1, notice("麦克风会话运行中 · 点按查看"))
+        if (cfg == null) {
+            if (Station.active == null) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         closeSession()
         Station.voice.begin()
         try {
+            startForeground(1, notice("麦克风会话运行中 · 点按查看"))
             val session = Session(cfg, Station.voice::connected, { Station.card = it }, ::failed)
             Station.active = session
             session.start()

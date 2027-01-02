@@ -48,7 +48,6 @@ class Kiosk : Activity() {
     private var capture: Snapshot? = null
     private var shown: Card? = null
     private var revision = 0
-    private var allowImage = false
 
     private fun dp(n: Int) = (resources.displayMetrics.density * n).toInt()
     private fun label(value: String, size: Int = 17) = TextView(this).apply {
@@ -204,7 +203,6 @@ class Kiosk : Activity() {
     private fun connect() {
         val cfg = waiting ?: return
         waiting = null
-        allowImage = cfg.link == Link.HUB && cfg.options.vision
         Station.pending = cfg
         try { startForegroundService(Intent(this, VoiceService::class.java)) }
         catch (_: Exception) { Station.pending = null; toast("请回到前台重试") }
@@ -269,14 +267,14 @@ class Kiosk : Activity() {
 
     private fun requestPhoto() {
         val session = Station.active
-        if (session == null || !allowImage || !budget().vision) return toast("请启用单帧并连接 Hub")
+        if (session == null || !session.canSendImage || !budget().vision) return toast("请启用单帧并连接 Hub")
         if (!granted(Manifest.permission.CAMERA)) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
             return
         }
         AlertDialog.Builder(this).setMessage("用摄像头拍一张照片并发送到当前 Hub？")
             .setNegativeButton("取消", null).setPositiveButton("拍摄并发送") { _, _ ->
-                if (session !== Station.active || !budget().vision) return@setPositiveButton
+                if (session !== Station.active || !session.canSendImage || !budget().vision) return@setPositiveButton
                 capture?.close()
                 capture = Snapshot(this) { jpeg ->
                     if (Station.active === session && budget().vision) session.image(jpeg)
