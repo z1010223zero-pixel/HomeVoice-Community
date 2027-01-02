@@ -90,6 +90,7 @@ class Wire(val id: String, val room: String) {
     private val seen = LinkedHashSet<String>()
 
     private var sequence = -1L
+    private var awaitingStop = false
 
     // Hub v1 permits unsequenced events. Only advance the cursor after validation.
     internal fun receive(text: String): JSONObject? {
@@ -132,6 +133,9 @@ class Wire(val id: String, val room: String) {
         if (m.has("event_id") && !remember("event:" + m.id("event_id"))) return null
         if (type == "ui_card" && m.has("confirm_id") && !remember("confirm:" + m.id("confirm_id"))) return null
         if (seq != null) sequence = seq
+        // An in-flight speaking update must not unmute a turn we just interrupted.
+        if (stop) awaitingStop = false
+        if (awaitingStop && type == "avatar_state" && m.opt("state") == "speaking") return null
         return m
     }
 
@@ -156,12 +160,14 @@ class Wire(val id: String, val room: String) {
 
     fun wake(keyword: String): JSONObject {
         sequence = -1L
+        awaitingStop = false
         turn = UUID.randomUUID().toString()
         state = Face.LISTENING
         return event("wake_detected").put("keyword", keyword).put("confidence", 1.0)
     }
 
     fun bargeIn(): JSONObject {
+        awaitingStop = true
         state = Face.LISTENING
         return event("barge_in").put("reason", "user_speech")
     }

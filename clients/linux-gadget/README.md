@@ -12,16 +12,21 @@ also runs the same exchange over a local WebSocket. No audio files are stored.
 
 For live Linux operation install ALSA utilities (arecord, aplay) and
 `python -m pip install 'websockets>=15,<18'`. Export GADGET_TOKEN from your
-device secret store. Use a trusted gateway with a valid TLS certificate.
+device secret store. For this repository's gateway, it must match
+`HOMEVOICE_API_TOKEN`. Use a trusted gateway with a valid TLS certificate.
+See [connection troubleshooting](../../docs/TROUBLESHOOTING.md).
 
     python gadget.py --url wss://gateway.example/v1/gadget/ws --device desk --room study
 
-Enter wake to open capture, stop to interrupt playback, end to release capture,
-then wake for a new turn. EOF exits. This is a manual wake/interrupt probe,
+After `welcome`, enter `wake` to open capture. During a turn, `stop` mutes
+new playback and sends `barge_in`. Buffered audio may continue until the
+gateway returns `tts_stop`, which clears the queue and stops the player.
+Capture stays open until `end`. Enter `wake` again for a new turn.
+A blank line or EOF exits. This is a manual wake/interrupt probe,
 not acoustic wake detection. Use a headset. No AEC, camera or local tools.
 For the active bound Tier-2 card, type approve or reject followed by a space
 and the one-time code in a private terminal. Do not record the terminal.
-Unbound/expired cards cannot be submitted. The gateway must provide confirm_id
+Confirmation cards expire locally after at most 60 seconds. The gateway must provide confirm_id
 and verify device binding, TTL, single use and code. During DND only urgent
 sources explicitly listed in welcome.urgent_sources with respect_dnd=false
 can speak. Text is displayed locally and speech requires gateway PCM.
