@@ -36,6 +36,10 @@ internal fun snapshotForDelivery(buffer: ByteBuffer): ByteArray? {
             marker in 0xf0..0xfd || pos + 2 > jpeg.size) return null
         val length = (byte(pos) shl 8) or byte(pos + 1)
         if (length < 2 || pos + length > jpeg.size) return null
+        // Do not copy metadata hidden inside a corrupt fixed-size segment.
+        if (marker in 0xdc..0xdd && length != 4) return null
+        if (marker in 0xc0..0xcf && marker !in listOf(0xc4, 0xcc) &&
+            (length < 11 || length != 8 + 3 * byte(pos + 7))) return null
         // A corrupt SOS length must not swallow the following metadata marker.
         if (marker == 0xda && (length < 8 || byte(pos + 2) !in 1..4 ||
                 length != 6 + 2 * byte(pos + 2))) return null
@@ -50,7 +54,7 @@ internal fun snapshotForDelivery(buffer: ByteBuffer): ByteArray? {
                 else if (byte(pos + 1) == 0 || byte(pos + 1) in 0xd0..0xd7) pos += 2
                 else break
             }
-            if (pos == start) return null
+            if (pos == start || (byte(start) == 0xff && byte(start + 1) != 0)) return null
             out.write(jpeg, start, pos - start)
         }
     }

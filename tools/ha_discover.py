@@ -4,6 +4,7 @@ Set HA_URL (HTTPS origin) and HA_TOKEN in the caller's environment.
 Use --output with a new private file, never commit its contents.
 """
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -24,18 +25,40 @@ def _reject_nonfinite(value):
     raise ValueError("invalid JSON number")
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def valid_ha_authority(authority):
+    # urlsplit can ignore suffixes after ']' or decode percent escapes later.
+    match = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9._-]+)(?::[0-9]+)?", authority)
+    if not match:
+        return False
+    host = match[1]
+    if host.startswith("["):
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            return False
+    return ".." not in host and not host.startswith(".")
+
+
 def states(origin, credential):
     if (not isinstance(origin, str) or any(ord(c) <= 32 for c in origin)
             or not isinstance(credential, str) or not credential.strip()
-            or any(ord(c) < 32 or c in "\r\n" for c in credential)):
+            or any(not 32 <= ord(c) <= 126 for c in credential)):
         raise ValueError("expected an HTTPS origin and credential")
-    url = urlsplit(origin)
     try:
+        url = urlsplit(origin)
         port = url.port
     except ValueError:
-        raise ValueError("invalid port") from None
+        raise ValueError("invalid HTTPS origin") from None
     if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None or
-            port == 0 or url.query or url.fragment or url.path not in ("", "/")):
+            port == 0 or "?" in origin or "#" in origin or url.path not in ("", "/")
+            or not valid_ha_authority(url.netloc)):
         raise ValueError("expected an HTTPS origin and credential")
     cred = credential.strip()
     request = Request(f"https://{url.netloc}/api/states", method="GET",
@@ -44,7 +67,8 @@ def states(origin, credential):
         raw = response.read(MAX_STATE_BYTES + 1)
     if len(raw) > MAX_STATE_BYTES:
         raise ValueError("state list too large")
-    data = json.loads(raw, parse_constant=_reject_nonfinite)
+    data = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_nonfinite,
+                      object_pairs_hook=_unique_fields)
     if not isinstance(data, list):
         raise ValueError("invalid state list")
     return data

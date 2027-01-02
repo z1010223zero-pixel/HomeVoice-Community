@@ -48,6 +48,36 @@ fun obj(vararg fields: Pair<String, Any>) = JSONObject().apply {
 
 private const val MAX_HUB_BYTES = 1024 * 1024
 
+private fun parseHubObject(text: String): JSONObject {
+    require(text.length <= MAX_HUB_BYTES && text.toByteArray().size <= MAX_HUB_BYTES)
+    // Bound recursion before JSONTokener, which also treats NUL as end of input.
+    var depth = 0
+    var quoted = false
+    var escaped = false
+    for (c in text) {
+        require(c >= ' ' || (!quoted && c in "\t\r\n"))
+        when {
+            escaped -> escaped = false
+            quoted && c == '\\' -> escaped = true
+            c == '"' -> quoted = !quoted
+            quoted -> continue
+            c == '{' || c == '[' -> require(++depth <= 64)
+            c == '}' || c == ']' -> require(--depth >= 0)
+            c == '\'' || c == '/' || c == '#' -> error("invalid JSON")
+        }
+    }
+    require(depth == 0 && !quoted)
+    try {
+        val parser = org.json.JSONTokener(text)
+        val message = parser.nextValue() as? JSONObject ?: error("expected object")
+        require(parser.nextClean() == 0.toChar())
+        return message
+    } catch (_: org.json.JSONException) {
+        // Android's parser exceptions may include the complete frame.
+        throw IllegalArgumentException("invalid Hub JSON")
+    }
+}
+
 private fun JSONObject.id(key: String) =
     requireNotNull((opt(key) as? String)?.takeIf { it.isNotBlank() })
 
@@ -94,10 +124,8 @@ class Wire(val id: String, val room: String) {
 
     // Hub v1 permits unsequenced events. Only advance the cursor after validation.
     internal fun receive(text: String): JSONObject? {
-        require(text.length <= MAX_HUB_BYTES && text.toByteArray().size <= MAX_HUB_BYTES)
-        val parser = org.json.JSONTokener(text)
-        val m = parser.nextValue() as? JSONObject ?: error("expected object")
-        require(parser.nextClean() == 0.toChar() && !m.has("error") && m.opt("v") == 1)
+        val m = parseHubObject(text)
+        require(!m.has("error") && m.opt("v") == 1)
         val type = m.id("type")
         val stop = type == "tts_stop"
         if ((stop || m.has("session_id")) && m.id("session_id") != session) return null
@@ -129,13 +157,13 @@ class Wire(val id: String, val room: String) {
             }
             else -> return null
         }
+        // Ignored speaking updates must not consume the pending stop's sequence.
+        if (awaitingStop && type == "avatar_state" && m.opt("state") == "speaking") return null
         if (type == "proactive_push" && "push:" + m.id("push_id") in seen) return null
         if (m.has("event_id") && !remember("event:" + m.id("event_id"))) return null
         if (type == "ui_card" && m.has("confirm_id") && !remember("confirm:" + m.id("confirm_id"))) return null
         if (seq != null) sequence = seq
-        // An in-flight speaking update must not unmute a turn we just interrupted.
         if (stop) awaitingStop = false
-        if (awaitingStop && type == "avatar_state" && m.opt("state") == "speaking") return null
         return m
     }
 
