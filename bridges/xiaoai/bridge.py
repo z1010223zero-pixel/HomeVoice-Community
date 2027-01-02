@@ -26,17 +26,24 @@ def config(file):
         values[name] = value.strip()
     if values.keys() != fields:
         raise ValueError("incomplete settings")
-    origin = values["GATEWAY_URL"]
+    _validate_gateway(values["GATEWAY_URL"], values["GADGET_TOKEN"])
+    return values
+
+
+def _validate_gateway(origin, credential):
     try:
         url = urlsplit(origin)
         if (url.scheme == "https" and url.hostname and url.username is None
                 and url.path in ("", "/") and url.port != 0 and not url.netloc.endswith(":")
-                and not any(c.isspace() or ord(c) < 32 or c in "\\?#\x7f" for c in origin)):
-            return values
+                and "%" not in url.netloc and ("[" not in url.netloc or
+                    (url.netloc.startswith("[") and url.netloc.partition("]")[2] in ("", f":{url.port}")))
+                and origin.isprintable() and not any(c.isspace() or c in "\\?#" for c in origin)
+                and credential and all(33 <= ord(c) <= 126 for c in credential)):
+            return
     except ValueError:
         # Never forward parser diagnostics containing the supplied origin.
         pass
-    raise ValueError("HTTPS gateway origin required")
+    raise ValueError("Invalid HTTPS gateway or credential")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -74,7 +81,12 @@ def _safe_error(exc, credentials):
     return error("Bridge request failed")
 
 
+def _invalid_constant(value):
+    raise ValueError("Invalid gateway JSON")
+
+
 def ask(origin, credential, text, session, turn):
+    _validate_gateway(origin, credential)
     payload = json.dumps({"session_id": session, "turn_id": turn, "text": text}).encode()
     req = Request(origin.rstrip("/") + "/v1/chat", data=payload, method="POST", headers={
         "Authorization": "Bearer " + credential, "Content-Type": "application/json"})
@@ -83,7 +95,9 @@ def ask(origin, credential, text, session, turn):
             body = response.read(65537)
         if len(body) > 65536:
             return None
-        data = json.loads(body.decode("utf-8"))
+        data = json.loads(body.decode("utf-8"), parse_constant=_invalid_constant)
+    except RecursionError:
+        error = ValueError("Invalid gateway JSON")
     except Exception as exc:
         if isinstance(exc, HTTPError):
             # open() raised before the response context manager was entered.
@@ -91,6 +105,9 @@ def ask(origin, credential, text, session, turn):
         # Raise after leaving the handler to avoid retaining a sensitive __context__.
         error = _safe_error(exc, (credential,))
     else:
+        if isinstance(data, dict) and (data.get("session_id", session) != session
+                                       or data.get("turn_id", turn) != turn):
+            return None
         return _reply(data, credential)
     raise error
 
@@ -123,8 +140,9 @@ class Bridge:
                 continue
             stamp = item.get("timestamp_ms")
             key = item.get("request_id")
-            if (type(stamp) is not int or not isinstance(key, str) or not key or
-                    stamp <= self.after or stamp <= now - 15000 or stamp > now + 1000):
+            if (type(stamp) is not int or not isinstance(key, str) or not key.strip()
+                    or not key.isprintable() or stamp <= self.after
+                    or stamp <= now - 15000 or stamp > now + 1000):
                 continue
             turn = hashlib.sha256(key.encode()).hexdigest()
             if turn in self.seen:
@@ -145,9 +163,10 @@ class Bridge:
         if not selected:
             return False
         # Only speak the newest request. Never replay a stale queue or retry TTS.
-        self.after, turn, text = max(selected)
+        selected_stamp, turn, text = max(selected)
+        self.after = selected_stamp
         reply = await self.gateway(text, self.session, turn)
-        if not reply:
+        if not reply or self.after != selected_stamp:
             return False
         return await self.speaker.text_to_speech(self.device, reply)
 
