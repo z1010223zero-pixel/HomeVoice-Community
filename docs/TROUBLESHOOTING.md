@@ -22,6 +22,11 @@
 | `400 text must be a non-empty string` | `POST /v1/chat` 需要 JSON 对象，例如 `{"text":"客厅灯亮着吗"}`。缺少 text、传入 null、数字或纯空白都会被拒绝。语音识别无结果时跳过提交。 |
 | `409 turn_id_conflict` | 同一 `session_id` 下的 `turn_id` 已用于不同的 `actor`、文本或 `uncertain` 值。核对客户端是否共用了默认会话。重试同一次请求时保持这些值不变。只有新的用户指令才分配新 turn_id，以免重复执行。 |
 
+## 打断后仍有声音或下一轮无声
+
+- [Android Hub](../clients/android-gadget/README.md) 点「打断」会立即清空本地播放队列。若下一轮无声，检查网关是否返回了同一 `session_id` 和 `turn_id` 的 `tts_stop`，并在新音频前发送 `avatar_state` 的 `speaking` 状态。已待机时点「开始说话」重新开轮。
+- [Linux 终端](../clients/linux-gadget/README.md) 输入 `stop` 后，已缓冲的声音可能持续到收到 `tts_stop`。检查网关是否响应 `barge_in`。要关闭采音，输入 `end`，等停止事件到达后再输入 `wake`。
+
 ## Tier-2 确认失败
 
 **`503 alert_delivery_failed`** 表示关闭演示内联确认后，独立通知未送达。网关立即取消待确认动作并阻止执行。`/v1/action` 直接返回 HTTP 503。`/v1/chat` 可能返回 HTTP 200，还要检查 `action_result` 或 `tool_results` 中的错误。核对 Webhook 地址、凭据或 Telegram 配置及接收端可达性。先用 mock 验证通知能送达，再重新发起需要确认的请求。不要开启演示确认来绕过故障。
