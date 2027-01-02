@@ -34,7 +34,12 @@ def extract_user_text(messages: Any) -> str:
 def build_models_response(providers: list[str]) -> dict[str, Any]:
     """Return an OpenAI-compatible GET /v1/models payload."""
     created = 0
-    model_ids = ["homevoice-jarvis", *providers]
+    model_ids = ["homevoice-jarvis"]
+    for provider in providers:
+        if isinstance(provider, str):
+            cleaned = provider.strip()
+            if cleaned:
+                model_ids.append(cleaned)
     seen: set[str] = set()
     data: list[dict[str, Any]] = []
     for mid in model_ids:
