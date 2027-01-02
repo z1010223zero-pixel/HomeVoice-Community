@@ -8,6 +8,7 @@
 - `homevoice/openai_endpoint.py`：`build_models_response` 过滤非字符串与空白 provider 名称并去重。
 - `homevoice/router.py`：`Session.turn` 拒绝非字符串与纯空白 `key`/`text`。
 - `tools/doctor.py`：拒绝带内嵌凭据或控制字符的 webhook URL（不回显密钥），并检出半配置的 Telegram 告警变量（即使在 `mock` 模式下）。
+- `tools/ha_discover.py`：拒绝 `origin`/`credential` 中的控制字符/CRLF、URL 内嵌密码及非法端口（`:0`、越界），并先 `strip()` 再按大小写不敏感过滤反射名称/实体。
 - `clients/android-gadget`：修复 `Audio.kt` 并发 flush/close 队列入队竞态与 `Protocol.kt` 过期 `speaking` 状态误恢复播放（`#28`）；补齐 2 组 100 步双工状态机测试与客户端文档。
 - `homevoice/executors.py`：修复 `MockHomeExecutor` 重复 `turn_on` 误反转开关及显式 `turn_off` 状态（`#27`）；补齐域名参数校验与 `ha_discover` 反射凭据脱敏（`#24`）。
 - 客户端与桥接：加固 `VoiceService` 生命周期与 CLI 校验脱敏（`#26`）、JPEG 元数据剥离、Kiosk 滞回、429 流关闭与断开清理（`#25`），以及基准脚本严格校验与 Python 3.10 兼容性（`#21`、`#23`）。
