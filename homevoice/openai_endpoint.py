@@ -7,28 +7,58 @@ import time
 from typing import Any
 
 
+def _valid_tool_call(call: Any) -> bool:
+    if not isinstance(call, dict) or call.get("type") != "function":
+        return False
+    fn = call.get("function")
+    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+        return False
+    if not all(isinstance(s, str) and s.strip() for s in (call.get("id"), fn.get("name"))):
+        return False
+    try:
+        return isinstance(json.loads(fn["arguments"]), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 def extract_user_text(messages: Any) -> str:
     """Extract the latest user message text from an OpenAI-style messages array."""
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
-    for msg in reversed(messages):
-        if not isinstance(msg, dict) or msg.get("role") != "user":
-            continue
-        content = msg.get("content", "")
-        if isinstance(content, str):
-            text = content.strip()
-            if text:
-                return text
-            continue
-        if isinstance(content, list):
-            parts: list[str] = []
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                    parts.append(block["text"])
-            joined = " ".join(parts).strip()
-            if joined:
-                return joined
-    raise ValueError("messages must contain at least one non-empty user message")
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") not in ("system", "developer", "user", "assistant", "tool"):
+            raise ValueError("invalid message role")
+        if "function_call" in msg:
+            raise ValueError("legacy function calls are unsupported")
+        calls = msg.get("tool_calls")
+        if calls is not None and (
+            msg["role"] != "assistant" or not isinstance(calls, list) or not calls
+            or not all(_valid_tool_call(call) for call in calls)
+        ):
+            raise ValueError("invalid tool calls")
+        if msg["role"] == "tool":
+            call_id = msg.get("tool_call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ValueError("invalid tool response")
+        if calls is None and not isinstance(msg.get("content"), (str, list)):
+            raise ValueError("invalid message content")
+    # Never fall back to an earlier device command on a malformed follow-up.
+    if messages[-1]["role"] != "user":
+        raise ValueError("last message must be from the user")
+    content = messages[-1].get("content")
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+                raise ValueError("invalid content block")
+            if block["type"] == "text":
+                if not isinstance(block.get("text"), str):
+                    raise ValueError("invalid text block")
+                parts.append(block["text"])
+        content = " ".join(parts)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("non-empty user text required")
+    return content.strip()
 
 
 def build_models_response(providers: list[str]) -> dict[str, Any]:

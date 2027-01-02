@@ -1,6 +1,7 @@
 """One sequential session. A retry must reuse its original turn ID."""
 from dataclasses import dataclass
 from hashlib import sha256
+from threading import RLock
 from typing import Protocol
 
 from .config import Config
@@ -32,21 +33,24 @@ class Session:
         self.writes = self.chat_calls = 0
         self.handed_off = False
         self.history = {}
+        self._lock = RLock()
 
     def turn(self, key: str, text: str, *, uncertain: bool = False) -> Result:
         if not isinstance(key, str) or not key.strip() or not isinstance(text, str) or not text.strip():
             raise ValueError("non-empty turn ID and text required")
         stamp = (sha256(text.encode()).digest(), uncertain)
-        if key in self.history:
-            old, result = self.history[key]
-            if old != stamp:
-                raise ValueError("turn ID already used")
+        # Serialize the whole turn, including handoff and publication to retries.
+        with self._lock:
+            if key in self.history:
+                old, result = self.history[key]
+                if old != stamp:
+                    raise ValueError("turn ID already used")
+                return result
+            # Reserve before dispatch. A failed backend never causes local replay.
+            self.history[key] = (stamp, Result("unknown"))
+            result = Result("clarify") if uncertain else self._route(text)
+            self.history[key] = (stamp, result)
             return result
-        # Reserve before dispatch. A failed backend never causes local replay.
-        self.history[key] = (stamp, Result("unknown"))
-        result = Result("clarify") if uncertain else self._route(text)
-        self.history[key] = (stamp, result)
-        return result
 
     def _route(self, text: str) -> Result:
         if not self.handed_off:

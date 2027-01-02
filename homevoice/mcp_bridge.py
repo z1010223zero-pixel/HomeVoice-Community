@@ -14,6 +14,24 @@ from .gateway_server import build_orchestrator_from_env
 from .jarvis import JarvisOrchestrator
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+MAX_RPC_BYTES = 65536
+MAX_RPC_DEPTH = 64
+
+
+def _valid_payload(msg: dict[str, Any]) -> bool:
+    stack = [(msg, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > MAX_RPC_DEPTH:
+                return False
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+    try:
+        encoded = json.dumps(msg, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return len(encoded.encode("utf-8")) <= MAX_RPC_BYTES
+    except (TypeError, ValueError, RecursionError):
+        return False
 
 
 def mcp_tools_schema() -> list[dict[str, Any]]:
@@ -35,9 +53,12 @@ def handle_rpc_message(
     actor: str = "mcp-client",
 ) -> dict[str, Any] | None:
     """Handle one MCP JSON-RPC 2.0 message and return a response dict (or None for notifications)."""
-    has_id = "id" in msg
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
     msg_id = msg.get("id")
-    if has_id and msg_id is not None and (isinstance(msg_id, bool) or not isinstance(msg_id, (str, int))):
+    if msg_id is None:
+        return None
+    if isinstance(msg_id, bool) or not isinstance(msg_id, (str, int)) or not _valid_payload(msg):
         return {
             "jsonrpc": "2.0",
             "id": None,
@@ -45,17 +66,10 @@ def handle_rpc_message(
         }
 
     method = msg.get("method")
-    if not isinstance(method, str) or not method.strip():
-        if has_id and msg_id is not None:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32600, "message": "Invalid Request"},
-            }
-        return None
+    if msg.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method.strip():
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "Invalid Request"}}
 
     raw_params = msg.get("params")
-    params = raw_params if isinstance(raw_params, dict) else {}
 
     if method == "notifications/initialized":
         return None
@@ -82,8 +96,6 @@ def handle_rpc_message(
         }
 
     if method == "tools/call":
-        if not has_id or msg_id is None:
-            return None
         name = raw_params.get("name") if isinstance(raw_params, dict) else None
         raw_args = raw_params.get("arguments") if isinstance(raw_params, dict) else None
         if (
@@ -114,8 +126,6 @@ def handle_rpc_message(
             },
         }
 
-    if not has_id or msg_id is None:
-        return None
     return {
         "jsonrpc": "2.0",
         "id": msg_id,
@@ -130,21 +140,27 @@ def main() -> None:
     args = parser.parse_args()
 
     orchestrator, _ = build_orchestrator_from_env(args.config, brain_override="mock", executor_override=args.executor)
-    for line in sys.stdin:
+    # Bound reads before decoding and drain an oversized frame through its newline.
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    while line := stream.readline(MAX_RPC_BYTES + 2):
+        newline = b"\n" if isinstance(line, bytes) else "\n"
+        oversized = len(line.rstrip(newline)) > MAX_RPC_BYTES
+        if oversized:
+            while line and not line.endswith(newline):
+                line = stream.readline(MAX_RPC_BYTES + 2)
         raw = line.strip()
-        if not raw:
+        if not raw and not oversized:
             continue
         try:
-            msg = json.loads(raw)
-        except ValueError:
+            if oversized:
+                raise ValueError("oversized frame")
+            msg = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        except (ValueError, RecursionError):
             response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         else:
-            if not isinstance(msg, dict):
-                response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
-            else:
-                response = handle_rpc_message(msg, orchestrator)
+            response = handle_rpc_message(msg, orchestrator)
         if response is not None:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.write(json.dumps(response) + "\n")
             sys.stdout.flush()
 
 
