@@ -1,11 +1,16 @@
 """Gadget v0.1, single negotiated PCM stream. No audio or tokens persisted."""
 import json
+import sys
 import time
 import uuid
 from collections import deque
 
 
-def encode(kind, **fields):
+def _invalid_constant(value):
+    raise ValueError("invalid event JSON")
+
+
+def encode(kind, /, **fields):
     return json.dumps(dict(v=1, type=kind, **fields), ensure_ascii=False)
 
 
@@ -30,6 +35,7 @@ class Gadget:
         self.reset()
 
     def reset(self):
+        self.ping = None
         self.ready = self.muted = False
         self.dnd = True
         self.urgent = []
@@ -50,6 +56,7 @@ class Gadget:
             raise ValueError("not connected")
         self.started = {"wake": self.clock()}
         self.metrics.clear()
+        self.card = None
         self.turn = dict(session_id=uuid.uuid4().hex, turn_id=uuid.uuid4().hex)
         self.queue.clear()
         self.muted = False
@@ -66,11 +73,18 @@ class Gadget:
         return encode("barge_in", **self.turn, reason="user_speech")
 
     def show(self, card):
+        if not isinstance(card, dict):
+            raise ValueError("invalid card")
         ttl = card.get("ttl_s", 60)
         if not card.get("card_id") or type(ttl) is not int or ttl <= 0:
             return
         if card.get("kind") == "confirm_tier2":
+            actions = card.get("actions", [])
+            if not isinstance(actions, list) or not all(isinstance(a, dict) for a in actions):
+                raise ValueError("invalid actions")
             ttl = min(ttl, 60)
+        if ttl > sys.float_info.max:
+            raise ValueError("invalid lifetime")
         self.card = card, self.clock() + ttl
 
     def action(self, approve, code):
@@ -94,14 +108,20 @@ class Gadget:
             if not self.muted:
                 self.queue.append(frame[1:])
             return
-        event = json.loads(frame)
+        try:
+            if not isinstance(frame, str) or len(frame) > 65536 or len(frame.encode()) > 65536:
+                raise ValueError("invalid frame size")
+            event = json.loads(frame, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError):
+            # Drop the decoder's reference to the untrusted payload.
+            event = None
         if not isinstance(event, dict) or not isinstance(event.get("type"), str) or not event["type"].strip():
             raise ValueError("expected an event with a non-empty type")
-        if event.get("v", 1) != 1:
+        if type(event.get("v", 1)) is not int or event.get("v", 1) != 1:
             raise ValueError("incompatible protocol")
         kind = event["type"]
         if kind == "welcome":
-            if event.get("accepted_codec") != "pcm_s16le":
+            if self.ready or event.get("accepted_codec") != "pcm_s16le":
                 raise ValueError("PCM negotiation failed")
             self.ready = True
             self.dnd = event.get("dnd_active", True) is not False
@@ -110,9 +130,14 @@ class Gadget:
                 self.urgent = []
         elif not self.ready:
             raise ValueError("welcome required")
-        elif any(k in event and event[k] != value for k, value in self.turn.items()):
+        elif any(k in event and (k not in self.turn or event[k] != self.turn[k])
+                 for k in ("session_id", "turn_id")):
+            return
+        elif "utterance_id" in event and (not self.turn or event["utterance_id"] != self.turn["turn_id"]):
             return
         elif kind == "tts_stop":
+            if not self.turn or not self.turn.keys() <= event.keys():
+                return
             self.queue.clear()
             self.muted = True
             self.state = "listening"
@@ -129,9 +154,9 @@ class Gadget:
         elif kind == "proactive_push":
             if not event.get("push_id") or event["push_id"] in self.seen:
                 return
-            self.seen.append(event["push_id"])
             if event.get("card"):
                 self.show(event["card"])
+            self.seen.append(event["push_id"])
             override = (event.get("priority") == "urgent" and
                         event.get("respect_dnd") is False and
                         event.get("source_agent") in self.urgent)

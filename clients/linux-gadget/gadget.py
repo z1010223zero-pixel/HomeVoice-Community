@@ -85,7 +85,6 @@ async def heartbeat(ws, g, interval=20):
 
 async def session(ws, g, args, commands):
     g.reset()
-    g.ping = None
     await ws.send(hello(args.device, args.room))
     alsa = ["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw"]
     player = mic = None
@@ -98,9 +97,10 @@ async def session(ws, g, args, commands):
         nonlocal mic
         try:
             while True:
-                line = (await commands.readline()).decode().strip()
-                if not line:
+                raw = await commands.readline()
+                if not raw:
                     raise EOFError
+                line = raw.decode().strip()
                 if line == "wake" and g.ready and mic is None:
                     mic = await asyncio.create_subprocess_exec("arecord", *alsa,
                                                               stdout=asyncio.subprocess.PIPE)
@@ -181,7 +181,9 @@ def live_token(address):
         url = urlsplit(address)
         if (url.scheme == "wss" and url.hostname and url.username is None
                 and url.port != 0 and not url.netloc.endswith(":")
-                and not any(c.isspace() or ord(c) < 32 or c in "\\?#\x7f" for c in address)
+                and "%" not in url.netloc and ("[" not in url.netloc or
+                    (url.netloc.startswith("[") and url.netloc.partition("]")[2] in ("", f":{url.port}")))
+                and address.isprintable() and not any(c.isspace() or c in "\\?#" for c in address)
                 and token and all(33 <= ord(c) <= 126 for c in token)):
             return token
     except ValueError:
@@ -205,18 +207,20 @@ async def live(args):
 
 async def reconnect(args, commands, connect, socket_error, token):
     g, delay = Gadget(), 1
-    while True:
+    while not commands.at_eof():
         connected_at = None
         try:
             async with connect(args.url, additional_headers={"Authorization": "Bearer " + token},
                                ping_interval=None, max_size=65536) as ws:
                 connected_at = g.clock()
                 await session(ws, g, args, commands)
-        except (socket_error, OSError, ValueError, asyncio.IncompleteReadError):
+        except (socket_error, OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
             # A welcome alone doesn't prove stability. Require one heartbeat interval.
             if g.ready and connected_at is not None and g.clock() - connected_at >= 20:
                 delay = 1
             g.reset()
+            if commands.at_eof():
+                return
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30)
         except EOFError:
@@ -237,4 +241,9 @@ if __name__ == "__main__":
     cli.add_argument("--device", default="desk")
     cli.add_argument("--room", default="study")
     options = cli.parse_args()
-    asyncio.run(loopback() if options.mock_audio else live(options))
+    try:
+        asyncio.run(loopback() if options.mock_audio else live(options))
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        sys.exit("Gadget stopped. Check settings and transport.")
