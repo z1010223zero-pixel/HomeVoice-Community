@@ -100,8 +100,20 @@ def describe(action):
     return f"{action['entity_id']}:{action['service']}({args})"
 
 
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
 def load_cases(path, groups):
-    cases = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        cases = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+        # Reject non-finite numbers (including overflowing exponents) and lone surrogates.
+        json.dumps(cases, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("unreadable or invalid JSON") from None
     if not isinstance(cases, list):
         raise ValueError("expected a list of benchmark cases")
     seen = set()

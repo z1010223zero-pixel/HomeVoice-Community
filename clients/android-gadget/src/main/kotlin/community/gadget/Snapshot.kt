@@ -50,6 +50,7 @@ internal fun snapshotForDelivery(buffer: ByteBuffer): ByteArray? {
                 else if (byte(pos + 1) == 0 || byte(pos + 1) in 0xd0..0xd7) pos += 2
                 else break
             }
+            if (pos == start) return null
             out.write(jpeg, start, pos - start)
         }
     }
@@ -66,6 +67,7 @@ class Snapshot(context: Context, private val deliver: (ByteArray) -> Unit) : Cam
 
     @SuppressLint("MissingPermission")
     fun take() {
+        check(!closed && reader == null)
         val id = cameras.cameraIdList.first()
         val map = requireNotNull(cameras.getCameraCharacteristics(id)
             .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))

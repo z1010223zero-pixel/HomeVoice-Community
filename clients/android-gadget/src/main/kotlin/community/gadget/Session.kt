@@ -25,9 +25,11 @@ class Connection(val link: Link, val key: String, val address: String,
         require(key.isNotBlank() && key.all { it.code in 33..126 })
         val path = when (link) {
             Link.HUB -> address.also {
-                val uri = URI(it)
+                val uri = try { URI(it) } catch (_: java.net.URISyntaxException) {
+                    throw IllegalArgumentException("invalid Hub address")
+                }
                 require(uri.scheme == "wss" && uri.host != null && uri.userInfo == null &&
-                    uri.query == null && uri.fragment == null && uri.path == "/v1/gadget/ws")
+                    uri.query == null && uri.fragment == null && uri.rawPath == "/v1/gadget/ws")
                 normalizeCertPin(certSha256)
             }
             Link.OPENAI -> "wss://api.openai.com/v1/realtime?model=gpt-realtime"
@@ -126,6 +128,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
     }
 
     fun start() {
+        check(!closed && !::ws.isInitialized)
         ws = client.newWebSocket(cfg.request(), this)
         main.postDelayed({ if (!ready) fail() }, 15000)
     }
@@ -236,8 +239,10 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
         activeConfirmUntil = 0L
     }
 
+    internal val canSendImage get() = hub && ready && !closed && cfg.options.vision
+
     fun image(jpeg: ByteArray) {
-        if (hub && ready && cfg.options.vision && jpeg.size <= 180000)
+        if (canSendImage && jpeg.size in 1..180000)
             send(wire.event("vision_frame").put("mime", "image/jpeg").put("trigger", "user")
                 .put("data_b64", Base64.encodeToString(jpeg, Base64.NO_WRAP)))
     }
@@ -338,6 +343,7 @@ class Session(private val cfg: Connection, private val status: (Face) -> Unit,
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { fail() }
 
     fun close() {
+        if (closed) return
         closed = true
         sending = false
         main.removeCallbacksAndMessages(null)

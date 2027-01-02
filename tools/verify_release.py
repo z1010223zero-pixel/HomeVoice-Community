@@ -1,18 +1,29 @@
-"""Verify source release metadata in CI with Python 3.11+."""
+"""Verify source release metadata. Python 3.10 can use tomli or pip's bundled copy."""
 import os
 from pathlib import Path
 import re
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        try:
+            from pip._vendor import tomli as tomllib
+        except ImportError:
+            tomllib = None
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    if tomllib is None:
+        raise SystemExit("install tomli to verify releases on Python 3.10")
     try:
         version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf8"))["project"]["version"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         raise SystemExit("missing or invalid pyproject.toml metadata") from None
-    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version, re.ASCII):
         raise SystemExit("expected a three-part version")
     if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get("GITHUB_REF_NAME") != "v" + version:
         raise SystemExit("tag and package version differ")
@@ -29,12 +40,24 @@ def main():
             text = path.read_text("utf8")
         except (OSError, UnicodeError):
             raise SystemExit(f"missing or unreadable release file: {name}") from None
-        if marker not in text:
+        if name == "README.md":
+            matches = re.search(re.escape(marker) + r"(?![\w.+-])", text)
+        elif name == "CHANGELOG.md":
+            matches = marker.rstrip() in text.splitlines()
+        else:
+            matches = marker in text
+        if not matches:
             raise SystemExit(f"version mismatch in {name}")
         if path.suffix == ".md":
             for url in re.findall(r"\]\(([^)]+)\)", text):
                 target = url.partition("#")[0]
-                if target and "://" not in target and not (path.parent / target).is_file():
+                if not target or "://" in target:
+                    continue
+                try:
+                    exists = (path.parent / target).is_file()
+                except (OSError, ValueError):
+                    exists = False
+                if not exists:
                     raise SystemExit(f"broken local link in {name}")
     print(f"v{version}: metadata and release links OK")
 
