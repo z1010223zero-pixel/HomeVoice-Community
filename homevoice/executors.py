@@ -186,8 +186,10 @@ class MockHomeExecutor:
             elif service == "send_command":
                 cmd = str(params.get("command", ""))
                 attrs["last_command"] = cmd
-                if cmd in {"power", "turn_on"}:
+                if cmd == "power":
                     snapshot["state"] = "on" if snapshot["state"] == "off" else "off"
+                elif cmd in {"turn_on", "turn_off"}:
+                    snapshot["state"] = "on" if cmd == "turn_on" else "off"
 
             self.write_count += 1
             if service == "send_command":
