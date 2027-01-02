@@ -25,12 +25,21 @@ def _reject_nonfinite(value):
 
 
 def states(origin, credential):
-    url = urlsplit(origin)
-    if (url.scheme != "https" or not url.hostname or url.username is not None or
-            url.query or url.fragment or url.path not in ("", "/") or not credential.strip()):
+    if (not isinstance(origin, str) or any(ord(c) <= 32 for c in origin)
+            or not isinstance(credential, str) or not credential.strip()
+            or any(ord(c) < 32 or c in "\r\n" for c in credential)):
         raise ValueError("expected an HTTPS origin and credential")
+    url = urlsplit(origin)
+    try:
+        port = url.port
+    except ValueError:
+        raise ValueError("invalid port") from None
+    if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None or
+            port == 0 or url.query or url.fragment or url.path not in ("", "/")):
+        raise ValueError("expected an HTTPS origin and credential")
+    cred = credential.strip()
     request = Request(f"https://{url.netloc}/api/states", method="GET",
-                      headers={"Authorization": "Bearer " + credential, "Accept": "application/json"})
+                      headers={"Authorization": "Bearer " + cred, "Accept": "application/json"})
     with build_opener(NoRedirect).open(request, timeout=10) as response:
         raw = response.read(MAX_STATE_BYTES + 1)
     if len(raw) > MAX_STATE_BYTES:
@@ -57,7 +66,8 @@ def candidate(rows, credential):
             continue
         if not all(c.isprintable() for c in name):
             continue
-        if "bearer " in name.lower() or (credential and (credential in name or credential in entity)):
+        cred = credential.strip().lower() if isinstance(credential, str) else ""
+        if "bearer " in name.lower() or (cred and (cred in name.lower() or cred in entity.lower())):
             continue
         # A name is not evidence for room membership or a control capability.
         devices[entity] = {"aliases": [name.strip()], "room": "", "capabilities": []}
