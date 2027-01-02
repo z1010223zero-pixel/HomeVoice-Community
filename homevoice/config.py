@@ -22,7 +22,11 @@ class Config:
 
 
 def load(path: Path) -> Config:
-    data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
+    raw = path.read_text(encoding="utf-8-sig")
+    try:
+        data = json.loads(raw, object_pairs_hook=unique)
+    except RecursionError:
+        raise ValueError("configuration nested too deeply") from None
     if not isinstance(data, dict) or data.keys() - {"devices", "allow", "mock_chat"}:
         raise ValueError("unknown configuration")
     devices = data.get("devices", {})
