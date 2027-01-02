@@ -4,6 +4,9 @@
 
 `v0.2.1` 候选加固（保持源码发布元数据为 `0.2.0`，待统一切换版本标签）：
 
+- `homevoice/executors.py`：模拟执行器校验实体 ID；两个执行器均拒绝锁域写入、参数类型错误及冲突的实体或服务字段。HA 响应中的 `NaN` 和 `Infinity` 按无效 JSON 处理。
+- `homevoice/config.py`：模拟器配置 JSON 嵌套过深时抛出命令行可处理的 `ValueError`。
+
 - `homevoice/mcp_bridge.py`：拒绝非法 JSON-RPC `id` 类型（`bool`/`dict`/`list`/`float`）与非字符串/空白 `method`（`-32600`）；忽略无 `id` 或 `id: null` 的 `tools/call` 通知以防状态副作用；校验 `tools/call` 的 `params`/`name`/`arguments` 结构（`-32602`）；未知方法不再回显原始 `method` 字符串（防止敏感信息泄漏）。
 - `homevoice/openai_endpoint.py`：`build_models_response` 过滤非字符串与空白 provider 名称并去重。
 - `homevoice/router.py`：`Session.turn` 拒绝非字符串与纯空白 `key`/`text`。

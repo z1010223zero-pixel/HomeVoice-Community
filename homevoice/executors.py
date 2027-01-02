@@ -46,8 +46,16 @@ def _number(value):
     return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
+def _valid_entity(entity_id):
+    return isinstance(entity_id, str) and _ENTITY_RE.fullmatch(entity_id) is not None
+
+
 def _valid(entity_id, service, params):
-    if service not in _FIELDS:
+    if not isinstance(service, str) or service not in _FIELDS or not isinstance(params, dict):
+        return False
+    if entity_id.startswith("lock."):
+        return False
+    if params.get("entity_id", entity_id) != entity_id or params.get("service", service) != service:
         return False
     if params.keys() - {"entity_id", "service"} - _FIELDS[service]:
         return False
@@ -153,6 +161,8 @@ class MockHomeExecutor:
             return items
 
     def get_state(self, entity_id: str) -> dict[str, Any] | None:
+        if not _valid_entity(entity_id):
+            return None
         with self._lock:
             snapshot = self._states.get(entity_id)
             if snapshot is None:
@@ -164,6 +174,8 @@ class MockHomeExecutor:
             }
 
     def execute(self, entity_id: str, service: str, params: dict[str, Any]) -> dict[str, Any]:
+        if not _valid_entity(entity_id):
+            return _result("", service, False, "unverifiable", error="invalid_entity_id")
         with self._lock:
             snapshot = self._states.get(entity_id)
             if snapshot is None:
@@ -200,6 +212,10 @@ class MockHomeExecutor:
 
 
 MAX_HA_RESPONSE_BYTES = 1_048_576
+
+
+def _reject_constant(value):
+    raise ValueError("Invalid JSON number")
 
 
 def valid_ha_url(raw: str) -> bool:
@@ -255,7 +271,7 @@ class HomeAssistantExecutor:
                 if len(raw_bytes) > MAX_HA_RESPONSE_BYTES:
                     raise RuntimeError("Home Assistant response too large")
                 raw = raw_bytes.decode("utf-8")
-                result = json.loads(raw) if raw.strip() else {}
+                result = json.loads(raw, parse_constant=_reject_constant) if raw.strip() else {}
                 if isinstance(result, dict):
                     state = result.get("state")
                     if isinstance(state, str) and (self._token in state or "bearer " in state.lower()):
@@ -283,7 +299,7 @@ class HomeAssistantExecutor:
         return items
 
     def get_state(self, entity_id: str) -> dict[str, Any] | None:
-        if not isinstance(entity_id, str) or not _ENTITY_RE.fullmatch(entity_id):
+        if not _valid_entity(entity_id):
             return None
         try:
             data = self._request("GET", f"/api/states/{entity_id}")
@@ -298,7 +314,7 @@ class HomeAssistantExecutor:
         }
 
     def execute(self, entity_id: str, service: str, params: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(entity_id, str) or not _ENTITY_RE.fullmatch(entity_id):
+        if not _valid_entity(entity_id):
             return _result("", service, False, "unverifiable", error="invalid_entity_id")
         domain = entity_id.split(".", 1)[0]
         if not _valid(entity_id, service, params):
