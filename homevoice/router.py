@@ -34,7 +34,7 @@ class Session:
         self.history = {}
 
     def turn(self, key: str, text: str, *, uncertain: bool = False) -> Result:
-        if not key or not text.strip():
+        if not isinstance(key, str) or not key.strip() or not isinstance(text, str) or not text.strip():
             raise ValueError("non-empty turn ID and text required")
         stamp = (sha256(text.encode()).digest(), uncertain)
         if key in self.history:

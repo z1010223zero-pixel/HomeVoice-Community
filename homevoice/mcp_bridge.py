@@ -35,9 +35,27 @@ def handle_rpc_message(
     actor: str = "mcp-client",
 ) -> dict[str, Any] | None:
     """Handle one MCP JSON-RPC 2.0 message and return a response dict (or None for notifications)."""
-    method = msg.get("method")
+    has_id = "id" in msg
     msg_id = msg.get("id")
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if has_id and msg_id is not None and (isinstance(msg_id, bool) or not isinstance(msg_id, (str, int))):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
+
+    method = msg.get("method")
+    if not isinstance(method, str) or not method.strip():
+        if has_id and msg_id is not None:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+        return None
+
+    raw_params = msg.get("params")
+    params = raw_params if isinstance(raw_params, dict) else {}
 
     if method == "notifications/initialized":
         return None
@@ -64,12 +82,24 @@ def handle_rpc_message(
         }
 
     if method == "tools/call":
-        name = str(params.get("name", ""))
-        arguments = params.get("arguments")
-        if not isinstance(arguments, dict):
-            arguments = {}
+        if not has_id or msg_id is None:
+            return None
+        name = raw_params.get("name") if isinstance(raw_params, dict) else None
+        raw_args = raw_params.get("arguments") if isinstance(raw_params, dict) else None
+        if (
+            not isinstance(raw_params, dict)
+            or not isinstance(name, str)
+            or not name.strip()
+            or (raw_args is not None and not isinstance(raw_args, dict))
+        ):
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params"},
+            }
+        arguments = raw_args if raw_args is not None else {}
         result = orchestrator.run_tool_call(
-            ToolCall(call_id=str(msg_id or "mcp"), name=name, arguments=arguments),
+            ToolCall(call_id=str(msg_id), name=name, arguments=arguments),
             actor=actor,
         )
         is_error = not bool(result.get("ok")) and not bool(result.get("pending_confirm"))
@@ -84,12 +114,12 @@ def handle_rpc_message(
             },
         }
 
-    if msg_id is None:
+    if not has_id or msg_id is None:
         return None
     return {
         "jsonrpc": "2.0",
         "id": msg_id,
-        "error": {"code": -32601, "message": f"Method not found: {method}"},
+        "error": {"code": -32601, "message": "Method not found"},
     }
 
 
