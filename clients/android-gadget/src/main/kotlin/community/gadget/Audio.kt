@@ -37,7 +37,11 @@ class Audio(rate: Int, private val fail: () -> Unit) {
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(channel)
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                     .setBufferSizeInBytes(pcmBuffer(rate, size)).build()
-                synchronized(lock) { player = track; track.play() }
+                synchronized(lock) {
+                    if (!active) return@thread
+                    player = track
+                    track.play()
+                }
                 while (active) {
                     val (generation, bytes) = out.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
                     var offset = 0
@@ -74,7 +78,11 @@ class Audio(rate: Int, private val fail: () -> Unit) {
         player?.run { pause(); flush(); if (active) play() }
     }
 
-    fun close() { active = false; flush() }
+    fun close() = synchronized(lock) {
+        if (!active) return@synchronized
+        active = false
+        flush()
+    }
 
     @SuppressLint("MissingPermission")
     fun capture(sampleRate: Int, needed: () -> Boolean, frame: (ByteArray) -> Unit) {

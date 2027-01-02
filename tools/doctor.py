@@ -22,6 +22,7 @@ from homevoice.env_loader import load_dotenv_file
 from homevoice.executors import valid_ha_url
 from homevoice.gateway_server import build_tls_context, validate_gateway_security
 from homevoice.security import load_jarvis_config
+from tools.ha_discover import valid_ha_authority
 
 
 def _truthy(env: Mapping[str, str], name: str) -> bool:
@@ -176,7 +177,8 @@ def run_doctor(
         missing_ha = [k for k in ("HA_URL", "HA_TOKEN") if not _present(env, k)]
         if missing_ha:
             checks.append(_check("executor", "error", f"homeassistant missing {', '.join(missing_ha)}"))
-        elif not valid_ha_url(env.get("HA_URL", "")):
+        elif (not valid_ha_url(env["HA_URL"])
+              or not valid_ha_authority(urlparse(env["HA_URL"].strip()).netloc)):
             checks.append(_check("executor", "error", "HA_URL must use http:// or https:// with a valid host"))
         elif not has_primary_alert:
             checks.append(
@@ -205,13 +207,18 @@ def _load_environment() -> bool:
     path = Path(".env")
     try:
         if path.exists():
+            seen = set()
             for line in path.read_text("utf-8-sig").splitlines():
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
                 key, sep, value = line.removeprefix("export ").partition("=")
-                if not sep or not re.fullmatch(r"(?!\d)\w+", key.strip()):
+                key = key.strip()
+                if os.name == "nt":
+                    key = key.upper()
+                if not sep or not re.fullmatch(r"(?!\d)\w+", key) or key in seen or "\x00" in value:
                     return False
+                seen.add(key)
                 value = value.strip()
                 if value.startswith(('"', "'")) and not re.fullmatch(
                     r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?""", value
