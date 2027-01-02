@@ -33,8 +33,13 @@ def _present(env: Mapping[str, str], name: str) -> bool:
 
 
 def _valid_http_url(raw: str) -> bool:
+    stripped = raw.strip()
+    if any(ord(c) <= 32 for c in stripped):
+        return False
     try:
-        parsed = urlparse(raw.strip())
+        parsed = urlparse(stripped)
+        if parsed.username is not None or parsed.password is not None:
+            return False
         return parsed.scheme in ("http", "https") and bool(parsed.hostname) and parsed.port != 0
     except ValueError:
         return False
@@ -157,7 +162,11 @@ def run_doctor(
         has_webhook = False
     else:
         has_webhook = bool(webhook_url)
-    has_telegram = _present(env, "HOMEVOICE_TELEGRAM_BOT_TOKEN") and _present(env, "HOMEVOICE_TELEGRAM_CHAT_ID")
+    has_tg_token = _present(env, "HOMEVOICE_TELEGRAM_BOT_TOKEN")
+    has_tg_chat = _present(env, "HOMEVOICE_TELEGRAM_CHAT_ID")
+    if has_tg_token != has_tg_chat:
+        checks.append(_check("alert_telegram", "error", "configure both HOMEVOICE_TELEGRAM_BOT_TOKEN and HOMEVOICE_TELEGRAM_CHAT_ID"))
+    has_telegram = has_tg_token and has_tg_chat
     has_primary_alert = has_webhook or has_telegram
     has_screen_aux = _present(env, "HOMEVOICE_SCREEN_ALERT_DEVICE")
 
